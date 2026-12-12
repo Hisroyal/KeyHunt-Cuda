@@ -96,6 +96,13 @@ __device__ __forceinline__ void field_normalize_u32(uint32_t r[8]) {
 	}
 }
 
+// Fast-path canonicalization: skips the 8-limb addc chain except when top 6 limbs are 0xFFFFFFFF (~2^-192 probability)
+__device__ __forceinline__ void field_normalize_fast_u32(uint32_t r[8]) {
+	if (__builtin_expect((r[7] & r[6] & r[5] & r[4] & r[3] & r[2]) == 0xFFFFFFFFu, 0)) {
+		field_normalize_u32(r);
+	}
+}
+
 __device__ __forceinline__ bool field_is_zero_u32(const uint32_t a[8]) {
 	if ((a[0] | a[1] | a[2] | a[3] | a[4] | a[5] | a[6] | a[7]) == 0u) return true;
 	return ((a[7] & a[6] & a[5] & a[4] & a[3] & a[2]) == 0xFFFFFFFFu) &&
@@ -249,7 +256,7 @@ __device__ __forceinline__ void field_add_u32_lazy(uint32_t r[8], const uint32_t
 	}
 }
 
-// Exact canonical modular subtraction for a, b < p -> r in [0, p-1] (single borrow pass, branchless)
+// Single-borrow subtraction for a < 2^256, canonical b < p -> r < 2^256 (and canonical r < p when a < p)
 __device__ __forceinline__ void field_sub_canon_u32(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
 	uint32_t t0, t1, t2, t3, t4, t5, t6, t7, borrow;
 	asm(
@@ -331,13 +338,14 @@ __device__ __forceinline__ uint32_t field_sub_parity_u32(const uint32_t t[8], co
 		: "r"(t[0]), "r"(t[1]), "r"(t[2]), "r"(t[3]), "r"(t[4]), "r"(t[5]), "r"(t[6]), "r"(t[7]),
 		  "r"(b[0]), "r"(b[1]), "r"(b[2]), "r"(b[3]), "r"(b[4]), "r"(b[5]), "r"(b[6]), "r"(b[7])
 	);
-	uint32_t d_ge_p = (uint32_t)(((d7 & d6 & d5 & d4 & d3 & d2) == 0xFFFFFFFFu) &&
-		((d1 == 0xFFFFFFFFu) || ((d1 == 0xFFFFFFFEu) && (d0 >= 0xFFFFFC2Fu))));
-	uint32_t flip = (borrow & 1u) | ((~borrow) & d_ge_p);
+	uint32_t flip = borrow & 1u;
+	if (__builtin_expect((borrow == 0u) && ((d7 & d6 & d5 & d4 & d3 & d2) == 0xFFFFFFFFu), 0)) {
+		if (d1 == 0xFFFFFFFFu || (d1 == 0xFFFFFFFEu && d0 >= 0xFFFFFC2Fu)) flip = 1u;
+	}
 	return (d0 ^ flip) & 1u;
 }
 
-// Fast exact LSB parity of ((t + b) mod p) where t < 2^256 and canonical b < p
+// 1-pass exact LSB parity of ((t + b) mod p) where t < 2^256 and canonical b < p
 __device__ __forceinline__ uint32_t field_add_parity_u32(const uint32_t t[8], const uint32_t b[8]) {
 	uint32_t s0, s1, s2, s3, s4, s5, s6, s7, c1;
 	asm(
@@ -354,25 +362,15 @@ __device__ __forceinline__ uint32_t field_add_parity_u32(const uint32_t t[8], co
 		: "r"(t[0]), "r"(t[1]), "r"(t[2]), "r"(t[3]), "r"(t[4]), "r"(t[5]), "r"(t[6]), "r"(t[7]),
 		  "r"(b[0]), "r"(b[1]), "r"(b[2]), "r"(b[3]), "r"(b[4]), "r"(b[5]), "r"(b[6]), "r"(b[7])
 	);
-	uint32_t d[8] = { s0, s1, s2, s3, s4, s5, s6, s7 };
-	if (c1) {
-		uint32_t c2;
-		asm(
-			"add.cc.u32  %0, %9,  977;\n\t"
-			"addc.cc.u32 %1, %10, 1;\n\t"
-			"addc.cc.u32 %2, %11, 0;\n\t"
-			"addc.cc.u32 %3, %12, 0;\n\t"
-			"addc.cc.u32 %4, %13, 0;\n\t"
-			"addc.cc.u32 %5, %14, 0;\n\t"
-			"addc.cc.u32 %6, %15, 0;\n\t"
-			"addc.cc.u32 %7, %16, 0;\n\t"
-			"addc.u32    %8, 0,   0;\n\t"
-			: "=&r"(d[0]), "=&r"(d[1]), "=&r"(d[2]), "=&r"(d[3]), "=&r"(d[4]), "=&r"(d[5]), "=&r"(d[6]), "=&r"(d[7]), "=&r"(c2)
-			: "r"(s0), "r"(s1), "r"(s2), "r"(s3), "r"(s4), "r"(s5), "r"(s6), "r"(s7)
-		);
-		return (d[0] ^ c2 ^ field_ge_p_u32(d)) & 1u;
+	uint32_t flip = c1;
+	if (__builtin_expect((s7 & s6 & s5 & s4 & s3 & s2) == 0xFFFFFFFFu, 0)) {
+		if (c1 == 0u) {
+			if (s1 == 0xFFFFFFFFu || (s1 == 0xFFFFFFFEu && s0 >= 0xFFFFFC2Fu)) flip ^= 1u;
+		} else {
+			if (s1 >= 0xFFFFFFFEu || (s1 == 0xFFFFFFFDu && s0 >= 0xFFFFF85Eu)) flip ^= 1u;
+		}
 	}
-	return (s0 ^ field_ge_p_u32(d)) & 1u;
+	return (s0 ^ flip) & 1u;
 }
 
 __device__ __forceinline__ void field_neg_u32(uint32_t r[8], const uint32_t a[8]) {
@@ -420,25 +418,22 @@ __device__ __forceinline__ void wide_reduce_secp256k1(uint32_t r[8], const uint3
 		: "r"(s[0]), "r"(s[1]), "r"(s[2]), "r"(s[3]), "r"(s[4]), "r"(s[5]), "r"(s[6]), "r"(s[7]),
 		  "r"(s[8]), "r"(s[9]), "r"(s[10]), "r"(s[11]), "r"(s[12]), "r"(s[13]), "r"(s[14]), "r"(s[15])
 	);
-	uint32_t f1l = t9 * 977u, c;
+	uint64_t f0 = (uint64_t)t8 * 977ULL;
+	uint64_t s12 = (f0 >> 32) + (uint64_t)t8 + (uint64_t)t9 * 977ULL;
+	uint32_t a0 = (uint32_t)f0;
+	uint32_t a1 = (uint32_t)s12;
+	uint32_t a2 = (uint32_t)(s12 >> 32) + t9;
+	uint32_t c;
 	asm(
-		"{\n\t"
-		".reg .u64 f0;\n\t .reg .u32 fl, fh;\n\t"
-		"mul.wide.u32 f0, %9, 977;\n\t mov.b64 {fl, fh}, f0;\n\t"
-		"add.cc.u32  %0, fl, %12;\n\t addc.cc.u32 %1, fh, %13;\n\t"
-		"addc.cc.u32 %2, %14, %10;\n\t addc.cc.u32 %3, %15, 0;\n\t"
-		"addc.cc.u32 %4, %16, 0;\n\t addc.cc.u32 %5, %17, 0;\n\t"
-		"addc.cc.u32 %6, %18, 0;\n\t addc.cc.u32 %7, %19, 0;\n\t"
+		"add.cc.u32  %0, %9,  %17;\n\t addc.cc.u32 %1, %10, %18;\n\t"
+		"addc.cc.u32 %2, %11, %19;\n\t addc.cc.u32 %3, %12, 0;\n\t"
+		"addc.cc.u32 %4, %13, 0;\n\t   addc.cc.u32 %5, %14, 0;\n\t"
+		"addc.cc.u32 %6, %15, 0;\n\t   addc.cc.u32 %7, %16, 0;\n\t"
 		"addc.u32    %8, 0,   0;\n\t"
-		"add.cc.u32  %1, %1, %9;\n\t addc.cc.u32 %2, %2, 0;\n\t addc.cc.u32 %3, %3, 0;\n\t addc.cc.u32 %4, %4, 0;\n\t"
-		"addc.cc.u32 %5, %5, 0;\n\t  addc.cc.u32 %6, %6, 0;\n\t addc.cc.u32 %7, %7, 0;\n\t addc.u32    %8, %8, 0;\n\t"
-		"add.cc.u32  %1, %1, %11;\n\t addc.cc.u32 %2, %2, 0;\n\t addc.cc.u32 %3, %3, 0;\n\t addc.cc.u32 %4, %4, 0;\n\t"
-		"addc.cc.u32 %5, %5, 0;\n\t  addc.cc.u32 %6, %6, 0;\n\t addc.cc.u32 %7, %7, 0;\n\t addc.u32    %8, %8, 0;\n\t"
-		"}"
 		: "=&r"(r[0]), "=&r"(r[1]), "=&r"(r[2]), "=&r"(r[3]), "=&r"(r[4]), "=&r"(r[5]), "=&r"(r[6]), "=&r"(r[7]), "=&r"(c)
-		: "r"(t8), "r"(t9), "r"(f1l), "r"(t0), "r"(t1), "r"(t2), "r"(t3), "r"(t4), "r"(t5), "r"(t6), "r"(t7)
+		: "r"(t0), "r"(t1), "r"(t2), "r"(t3), "r"(t4), "r"(t5), "r"(t6), "r"(t7), "r"(a0), "r"(a1), "r"(a2)
 	);
-	if (c) {
+	if (__builtin_expect(c != 0u, 0)) {
 		asm(
 			"add.cc.u32  %0, %0, 977;\n\t addc.cc.u32 %1, %1, 1;\n\t"
 			"addc.cc.u32 %2, %2, 0;\n\t   addc.cc.u32 %3, %3, 0;\n\t"
@@ -543,6 +538,10 @@ __device__ __forceinline__ void field_mul_u32(uint32_t r[8], const uint32_t a[8]
 		  "r"(mid[0]), "r"(mid[1]), "r"(mid[2]), "r"(mid[3]), "r"(mid[4]), "r"(mid[5]), "r"(mid[6]), "r"(mid[7]), "r"(mid[8])
 	);
 	wide_reduce_secp256k1(r, s);
+}
+
+__device__ __noinline__ void field_mul_noinline_u32(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
+	field_mul_u32(r, a, b);
 }
 
 __device__ __forceinline__ void field_sqr_u32(uint32_t r[8], const uint32_t a[8]) {
@@ -1066,6 +1065,10 @@ __device__ __forceinline__ bool check_comp_p2pkh_u32(const uint32_t px[8], uint3
 	       (h3 == c_FastTargetH160[3]) && (h4 == c_FastTargetH160[4]);
 }
 
+__device__ __noinline__ bool check_comp_p2pkh_cold_u32(const uint32_t px[8], uint32_t isOdd) {
+	return check_comp_p2pkh_u32(px, isOdd);
+}
+
 // ---------------------------------------------------------------------------
 // 4. Match Recording & Warp-Cooperative Batch Inversion
 // ---------------------------------------------------------------------------
@@ -1110,9 +1113,9 @@ __device__ __forceinline__ void warp_batch_invert_u32(uint32_t inv_out[8], const
 #pragma unroll
 	for (int d = 1; d < 32; d <<= 1) {
 		shfl_up_256_u32(tmp, L, d);
-		if (lane >= d) field_mul_u32(L, L, tmp);
+		if (lane >= d) field_mul_noinline_u32(L, L, tmp);
 		shfl_down_256_u32(tmp, R, d);
-		if (lane + d < 32) field_mul_u32(R, R, tmp);
+		if (lane + d < 32) field_mul_noinline_u32(R, R, tmp);
 	}
 
 	uint32_t winv[8];
@@ -1125,9 +1128,25 @@ __device__ __forceinline__ void warp_batch_invert_u32(uint32_t inv_out[8], const
 	shfl_up_256_u32(L_prev, L, 1);
 	shfl_down_256_u32(R_next, R, 1);
 
-	if (lane == 0)       field_mul_u32(inv_out, winv, R_next);
-	else if (lane == 31) field_mul_u32(inv_out, winv, L_prev);
-	else { field_mul_u32(tmp, L_prev, R_next); field_mul_u32(inv_out, tmp, winv); }
+	if (lane == 0)       field_mul_noinline_u32(inv_out, winv, R_next);
+	else if (lane == 31) field_mul_noinline_u32(inv_out, winv, L_prev);
+	else { field_mul_noinline_u32(tmp, L_prev, R_next); field_mul_noinline_u32(inv_out, tmp, winv); }
+}
+
+__device__ __noinline__ void advance_anchor_cold_u32(uint32_t sx[8], uint32_t sy[8], const uint32_t inv_acc[8]) {
+	uint32_t dy[8], lam[8], lam2[8], nx[8], ny[8], S[8];
+	field_add_u32(S, sx, c_FastWaveGx);
+	field_sub_u32(dy, c_FastWaveGy, sy);
+	field_mul_u32(lam, dy, inv_acc);
+	field_sqr_u32(lam2, lam);
+	field_sub_u32(nx, lam2, S);
+	field_normalize_u32(nx);
+	field_sub_u32(ny, c_FastWaveGx, nx);
+	field_mul_u32(ny, ny, lam);
+	field_sub_u32(ny, ny, c_FastWaveGy);
+	field_normalize_u32(ny);
+	copy256_u32(sx, nx);
+	copy256_u32(sy, ny);
 }
 
 // ---------------------------------------------------------------------------
@@ -1334,9 +1353,9 @@ void compute_p2pkh_single_fast_kernel(
 		{
 			uint32_t px_c[8];
 			copy256_u32(px_c, sx);
-			field_normalize_u32(px_c);
+			field_normalize_fast_u32(px_c);
 			uint32_t odd_c = (sy[0] ^ field_ge_p_u32(sy)) & 1u;
-			if (check_comp_p2pkh_u32(px_c, odd_c)) {
+			if (check_comp_p2pkh_cold_u32(px_c, odd_c)) {
 				record_fast_match(d_MatchBuf, tid, waveOffsetBase + w, (uint32_t)FAST_H);
 			}
 		}
@@ -1375,6 +1394,7 @@ void compute_p2pkh_single_fast_kernel(
 			field_mul_u32(inv_acc, inv_acc, dx);
 
 			field_add_canon_lazy_u32(S, sx, c_FastGx[j]);
+			field_normalize_fast_u32(S);
 
 #pragma unroll 1
 			for (int sign = 0; sign < 2; sign++) {
@@ -1386,8 +1406,8 @@ void compute_p2pkh_single_fast_kernel(
 				}
 				field_mul_u32(lam, dy, inv_j);
 				field_sqr_u32(lam2, lam);
-				field_sub_u32(px_out, lam2, S);
-				field_normalize_u32(px_out);
+				field_sub_canon_u32(px_out, lam2, S);
+				field_normalize_fast_u32(px_out);
 				if (sign == 0) {
 					field_sub_canon_u32(t_y, c_FastGx[j], px_out);
 				} else {
@@ -1405,21 +1425,7 @@ void compute_p2pkh_single_fast_kernel(
 		}
 
 		// Advance center anchor point: (sx, sy) += (c_FastWaveGx, c_FastWaveGy)
-		{
-			uint32_t dy[8], lam[8], lam2[8], nx[8], ny[8], S[8];
-			field_add_u32(S, sx, c_FastWaveGx);
-			field_sub_u32(dy, c_FastWaveGy, sy);
-			field_mul_u32(lam, dy, inv_acc);
-			field_sqr_u32(lam2, lam);
-			field_sub_u32(nx, lam2, S);
-			field_normalize_u32(nx);
-			field_sub_u32(ny, c_FastWaveGx, nx);
-			field_mul_u32(ny, ny, lam);
-			field_sub_u32(ny, ny, c_FastWaveGy);
-			field_normalize_u32(ny);
-			copy256_u32(sx, nx);
-			copy256_u32(sy, ny);
-		}
+		advance_anchor_cold_u32(sx, sy, inv_acc);
 	}
 
 #pragma unroll
