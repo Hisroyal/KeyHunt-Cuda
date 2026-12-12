@@ -12,6 +12,12 @@
 #include <iostream>
 #include <sstream>
 #include <cassert>
+#include <deque>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <chrono>
+#include <memory>
 #ifndef WIN64
 #include <pthread.h>
 #endif
@@ -897,11 +903,16 @@ void KeyHunt::getGPUStartingKeys(Int & tRangeStart, Int & tRangeEnd, int groupSi
 void KeyHunt::RunFastGPURange(GPUEngine* g, int thId, const Int& tRangeStart, const Int& tRangeEnd, bool& shouldExit, bool emitProgress)
 {
 #ifdef WITHGPU
-	Int totalWaves;
-	if (!g->InitFastRange(secp, tRangeStart, tRangeEnd, totalWaves)) {
-		return;
-	}
+	RunFastGPURangePipelined(g, thId, tRangeStart, tRangeEnd, shouldExit, emitProgress, nullptr, nullptr);
+#endif
+}
 
+#ifdef WITHGPU
+void KeyHunt::RunFastGPURangePipelined(GPUEngine* g, int thId, const Int& tRangeStart, const Int& tRangeEnd,
+	bool& shouldExit, bool emitProgress,
+	const FastRangePrelaunch* seedIn,
+	const std::function<bool(int freeSlot, FastRangePrelaunch& seedOut)>& prelaunchNext)
+{
 	Int W;
 	W.SetInt64((uint64_t)g->GetNbThread() * (uint64_t)g->GetFastGroupSize());
 
@@ -977,9 +988,25 @@ void KeyHunt::RunFastGPURange(GPUEngine* g, int thId, const Int& tRangeStart, co
 	};
 
 	const uint32_t chunkMaxWaves = 32;
+	Int totalWaves;
 	Int waveDone;
-	waveDone.SetInt32(0);
 	int nextSlot = 0;
+
+	if (seedIn != nullptr && seedIn->active) {
+		totalWaves.Set((Int*)&seedIn->totalWaves);
+		inflight[seedIn->slot & 1].active = true;
+		inflight[seedIn->slot & 1].numWaves = seedIn->numWaves;
+		inflight[seedIn->slot & 1].batchWaveBase.SetInt32(0);
+		waveDone.SetInt64((uint64_t)seedIn->numWaves);
+		nextSlot = (seedIn->slot & 1) ^ 1;
+	}
+	else {
+		if (!g->InitFastRange(secp, tRangeStart, tRangeEnd, totalWaves)) {
+			return;
+		}
+		waveDone.SetInt32(0);
+		nextSlot = 0;
+	}
 
 	while (waveDone.IsLower(&totalWaves) && !endOfSearch && !shouldExit) {
 		Int waveMinK(&W);
@@ -1047,11 +1074,25 @@ void KeyHunt::RunFastGPURange(GPUEngine* g, int thId, const Int& tRangeStart, co
 		}
 	}
 
-	drainSlot(nextSlot ^ 1);
-	drainSlot(nextSlot);
-	g->SyncFastStream();
-#endif
+	int otherSlot = nextSlot;
+	int lastSlot = nextSlot ^ 1;
+	drainSlot(otherSlot);
+
+	bool didPrelaunch = false;
+	if (!shouldExit && prelaunchNext && inflight[lastSlot].active) {
+		FastRangePrelaunch nextSeed;
+		nextSeed.active = false;
+		if (prelaunchNext(otherSlot, nextSeed) && nextSeed.active) {
+			didPrelaunch = true;
+		}
+	}
+
+	drainSlot(lastSlot);
+	if (!didPrelaunch) {
+		g->SyncFastStream();
+	}
 }
+#endif
 
 // ----------------------------------------------------------------------------
 
@@ -1534,42 +1575,211 @@ void KeyHunt::SearchRangeStdin(std::vector<int> gpuId, std::vector<int> gridSize
 		return s;
 	};
 
-	std::string line;
-	while (!should_exit && std::getline(std::cin, line)) {
-		size_t first = line.find_first_not_of(" \t\r\n");
-		if (first == std::string::npos) continue;
-		size_t last = line.find_last_not_of(" \t\r\n");
-		std::string trimmed = line.substr(first, last - first + 1);
+	struct StdinRangeItem {
+		std::string startStr;
+		std::string endStr;
+		Int rStart;
+		Int rEnd;
+	};
 
-		size_t colon = trimmed.find(':');
-		if (colon == std::string::npos) {
-			fprintf(stderr, "[RANGE_ERR] Invalid range format (expected START_HEX:END_HEX): %s\n", trimmed.c_str());
-			continue;
+	struct StdinQueueState {
+		std::mutex mu;
+		std::condition_variable cv;
+		std::deque<std::string> rawLines;
+		bool eof = false;
+	};
+	auto qState = std::make_shared<StdinQueueState>();
+
+	std::thread readerThread([qState]() {
+		std::string line;
+		while (std::getline(std::cin, line)) {
+			{
+				std::lock_guard<std::mutex> lk(qState->mu);
+				qState->rawLines.push_back(std::move(line));
+			}
+			qState->cv.notify_one();
+		}
+		{
+			std::lock_guard<std::mutex> lk(qState->mu);
+			qState->eof = true;
+		}
+		qState->cv.notify_all();
+	});
+
+	auto tryPopRange = [&](StdinRangeItem& out, bool waitForLine) -> bool {
+		while (!should_exit) {
+			std::string line;
+			{
+				std::unique_lock<std::mutex> lk(qState->mu);
+				if (qState->rawLines.empty()) {
+					if (qState->eof || !waitForLine) {
+						return false;
+					}
+					qState->cv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
+						return !qState->rawLines.empty() || qState->eof || should_exit;
+					});
+					if (should_exit || (qState->rawLines.empty() && qState->eof)) {
+						return false;
+					}
+					if (qState->rawLines.empty()) {
+						continue;
+					}
+				}
+				line = std::move(qState->rawLines.front());
+				qState->rawLines.pop_front();
+			}
+
+			size_t first = line.find_first_not_of(" \t\r\n");
+			if (first == std::string::npos) continue;
+			size_t last = line.find_last_not_of(" \t\r\n");
+			std::string trimmed = line.substr(first, last - first + 1);
+
+			size_t colon = trimmed.find(':');
+			if (colon == std::string::npos) {
+				fprintf(stderr, "[RANGE_ERR] Invalid range format (expected START_HEX:END_HEX): %s\n", trimmed.c_str());
+				continue;
+			}
+
+			std::string startStr = stripHexPrefix(trimmed.substr(0, colon));
+			std::string endStr = stripHexPrefix(trimmed.substr(colon + 1));
+			if (startStr.empty() || endStr.empty()) {
+				fprintf(stderr, "[RANGE_ERR] Empty range endpoint: %s\n", trimmed.c_str());
+				continue;
+			}
+
+			Int rStart, rEnd;
+			rStart.SetBase16(startStr.c_str());
+			rEnd.SetBase16(endStr.c_str());
+			if (rStart.IsZero() || rStart.IsGreater(&rEnd)) {
+				fprintf(stderr, "[RANGE_ERR] Invalid range bounds: %s\n", trimmed.c_str());
+				continue;
+			}
+
+			out.startStr = std::move(startStr);
+			out.endStr = std::move(endStr);
+			out.rStart.Set(&rStart);
+			out.rEnd.Set(&rEnd);
+			return true;
+		}
+		return false;
+	};
+
+	const bool useFastPipeline = (nbGPUThread == 1 && engines[0]->IsFastP2PKH());
+	bool hasSeeded = false;
+	StdinRangeItem seededItem;
+	FastRangePrelaunch seededPrelaunch;
+	seededPrelaunch.active = false;
+	double seededStartTick = 0.0;
+
+	Int fastW;
+	Int fastOrderMinusW;
+	if (useFastPipeline) {
+		fastW.SetInt64((uint64_t)engines[0]->GetNbThread() * (uint64_t)engines[0]->GetFastGroupSize());
+		fastOrderMinusW.Set(&secp->order);
+		fastOrderMinusW.Sub(&fastW);
+	}
+
+	auto prelaunchNextRange = [&](int freeSlot, FastRangePrelaunch& seedOut) -> bool {
+		if (!useFastPipeline || should_exit) return false;
+		StdinRangeItem nextItem;
+		if (!tryPopRange(nextItem, false)) {
+			return false;
 		}
 
-		std::string startStr = stripHexPrefix(trimmed.substr(0, colon));
-		std::string endStr = stripHexPrefix(trimmed.substr(colon + 1));
-		if (startStr.empty() || endStr.empty()) {
-			fprintf(stderr, "[RANGE_ERR] Empty range endpoint: %s\n", trimmed.c_str());
-			continue;
+		Int nextTotalWaves;
+		Point nextBaseP;
+		uint32_t nextBaseIsInf = 0u;
+		if (!engines[0]->ComputeFastRangeParams(secp, nextItem.rStart, nextItem.rEnd,
+			nextTotalWaves, nextBaseP, nextBaseIsInf)) {
+			return false;
 		}
 
+		engines[0]->ResetFastMatches(freeSlot);
+		if (!engines[0]->EnqueueFastRangeInit(nextBaseP, nextBaseIsInf)) {
+			return false;
+		}
+
+		Int w0MaxK(&nextItem.rStart);
+		w0MaxK.Add(&fastW);
+		w0MaxK.SubOne();
+		bool w0Guarded = nextItem.rStart.IsLowerOrEqual(&fastW) || w0MaxK.IsGreaterOrEqual(&fastOrderMinusW);
+
+		uint32_t nWaves = 1u;
+		if (!w0Guarded) {
+			nWaves = 32u;
+			if (nextTotalWaves.GetBitLength() <= 32 && nextTotalWaves.bits[0] < nWaves) {
+				nWaves = nextTotalWaves.bits[0];
+			}
+			Int batchMaxK(&fastW);
+			batchMaxK.Mult((uint64_t)nWaves);
+			batchMaxK.Add(&nextItem.rStart);
+			batchMaxK.SubOne();
+			if (batchMaxK.IsGreaterOrEqual(&fastOrderMinusW)) {
+				nWaves = 1u;
+			}
+		}
+
+		if (!engines[0]->LaunchFastWavesAsync(freeSlot, 0u, nWaves, w0Guarded)) {
+			return false;
+		}
+		engines[0]->RecordFastEvent(freeSlot);
+
+		seedOut.active = true;
+		seedOut.slot = freeSlot;
+		seedOut.numWaves = nWaves;
+		seedOut.totalWaves.Set(&nextTotalWaves);
+
+		seededItem.startStr = std::move(nextItem.startStr);
+		seededItem.endStr = std::move(nextItem.endStr);
+		seededItem.rStart.Set(&nextItem.rStart);
+		seededItem.rEnd.Set(&nextItem.rEnd);
+		seededPrelaunch.active = true;
+		seededPrelaunch.slot = freeSlot;
+		seededPrelaunch.numWaves = nWaves;
+		seededPrelaunch.totalWaves.Set(&nextTotalWaves);
+		hasSeeded = true;
+		return true;
+	};
+
+	while (!should_exit) {
+		std::string startStr, endStr;
 		Int rStart, rEnd;
-		rStart.SetBase16(startStr.c_str());
-		rEnd.SetBase16(endStr.c_str());
-		if (rStart.IsZero() || rStart.IsGreater(&rEnd)) {
-			fprintf(stderr, "[RANGE_ERR] Invalid range bounds: %s\n", trimmed.c_str());
-			continue;
+		FastRangePrelaunch curSeed;
+		curSeed.active = false;
+		double t0 = 0.0;
+
+		if (hasSeeded) {
+			startStr = std::move(seededItem.startStr);
+			endStr = std::move(seededItem.endStr);
+			rStart.Set(&seededItem.rStart);
+			rEnd.Set(&seededItem.rEnd);
+			curSeed.active = seededPrelaunch.active;
+			curSeed.slot = seededPrelaunch.slot;
+			curSeed.numWaves = seededPrelaunch.numWaves;
+			curSeed.totalWaves.Set(&seededPrelaunch.totalWaves);
+			seededPrelaunch.active = false;
+			hasSeeded = false;
+			t0 = seededStartTick;
+		}
+		else {
+			StdinRangeItem curItem;
+			if (!tryPopRange(curItem, true)) {
+				break;
+			}
+			startStr = std::move(curItem.startStr);
+			endStr = std::move(curItem.endStr);
+			rStart.Set(&curItem.rStart);
+			rEnd.Set(&curItem.rEnd);
+			t0 = Timer::get_tick();
 		}
 
 		endOfSearch = false;
 		nbFoundKey = 0;
 		memset(counters, 0, sizeof(counters));
 
-		double t0 = Timer::get_tick();
-
-		if (nbGPUThread == 1 && engines[0]->IsFastP2PKH()) {
-			RunFastGPURange(engines[0], 0x80L, rStart, rEnd, should_exit, true);
+		if (useFastPipeline) {
+			RunFastGPURangePipelined(engines[0], 0x80L, rStart, rEnd, should_exit, true,
+				curSeed.active ? &curSeed : nullptr, prelaunchNextRange);
 		}
 		else {
 			Int totalKeys(&rEnd);
@@ -1633,6 +1843,9 @@ void KeyHunt::SearchRangeStdin(std::vector<int> gpuId, std::vector<int> gridSize
 		}
 
 		double t1 = Timer::get_tick();
+		if (hasSeeded) {
+			seededStartTick = t1;
+		}
 		double elapsed = t1 - t0;
 		if (elapsed < 1e-6) elapsed = 1e-6;
 		uint64_t totalScanned = getGPUCount();
@@ -1641,6 +1854,22 @@ void KeyHunt::SearchRangeStdin(std::vector<int> gpuId, std::vector<int> gridSize
 		printf("[RANGE_DONE] %s:%s elapsed=%.6f speed=%.4f found=%d\n",
 			startStr.c_str(), endStr.c_str(), elapsed, speedGks, (nbFoundKey > 0) ? 1 : 0);
 		fflush(stdout);
+	}
+
+	if (hasSeeded && useFastPipeline) {
+		engines[0]->SyncFastStream();
+	}
+
+	bool canJoinReader = false;
+	{
+		std::lock_guard<std::mutex> lk(qState->mu);
+		canJoinReader = qState->eof;
+	}
+	if (canJoinReader) {
+		readerThread.join();
+	}
+	else {
+		readerThread.detach();
 	}
 
 	for (int i = 0; i < nbGPUThread; i++) {

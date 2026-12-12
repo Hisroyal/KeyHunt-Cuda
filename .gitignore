@@ -1,0 +1,90 @@
+# Windows / MSVC / MSBuild / CUDA build outputs
+/x64/
+/Win32/
+/Debug/
+/Release/
+KeyHunt-Cuda/x64/
+KeyHunt-Cuda/Debug/
+KeyHunt-Cuda/Release/
+BinSort/x64/
+BinSort/Debug/
+BinSort/Release/
+
+*.obj
+*.iobj
+*.ipdb
+*.pdb
+*.idb
+*.ilk
+*.exp
+*.exe
+*.tlog
+*.tlog/
+*.lastbuildstate
+*.recipe
+*.deps
+*.cu.cache
+*.Build.CppClean.log
+*.vcxproj.FileListAbsolute.txt
+*.log
+
+# CUDA intermediate files
+*.ptx
+*.cubin
+*.fatbin
+*.cudafe1.*
+*.cudafe2.*
+*.module_id
+*.reg.c
+
+# Visual Studio local state
+.vs/
+ipch/
+*.suo
+*.sdf
+*.opensdf
+*.ncb
+*.user
+*.vcxproj.user
+
+# Linux / Make build outputs
+obj/
+KeyHunt-Cuda/obj/
+KeyHunt-Cuda/KeyHunt
+BinSort/BinSort
+*.o
+*.a
+*.so
+*.out
+
+# Preserve prebuilt Windows GMP dependency libraries
+!gmp/lib/
+!gmp/lib/**
+
+# Python & gpu71.py local runtime state
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+status.json
+FOUND_*.txt
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Non-build runner, tests, reports, dumps & unused DLLs
+gpu71.py
+tests/
+OPTIMIZATION_REPORT.md
+keyhunt_source.txt
+*.dll

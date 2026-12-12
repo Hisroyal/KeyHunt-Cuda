@@ -617,13 +617,9 @@ int GPUEngine::GetFastGroupSize() const
 
 // ----------------------------------------------------------------------------
 
-static cudaError_t queryFastP2PKHMaxBlocks(int smMajor, int blk, size_t smemBytes, int& outBlocks)
+static cudaError_t queryFastP2PKHMaxBlocks(int blk, size_t smemBytes, int& outBlocks)
 {
 	if (blk <= 128) {
-		if (smMajor >= 12) {
-			return cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-				&outBlocks, compute_p2pkh_single_fast_kernel<128, 4>, blk, smemBytes);
-		}
 		return cudaOccupancyMaxActiveBlocksPerMultiprocessor(
 			&outBlocks, compute_p2pkh_single_fast_kernel<128, FAST_MIN_BLOCKS>, blk, smemBytes);
 	}
@@ -635,19 +631,13 @@ static cudaError_t queryFastP2PKHMaxBlocks(int smMajor, int blk, size_t smemByte
 		&outBlocks, compute_p2pkh_single_fast_kernel<512, 1>, blk, smemBytes);
 }
 
-static void launchFastP2PKHKernel(int smMajor, int grid, int blk, size_t smemBytes, cudaStream_t st,
+static void launchFastP2PKHKernel(int grid, int blk, size_t smemBytes, cudaStream_t st,
 	uint32_t* px, uint32_t* py, uint4* prefix, uint32_t threads,
 	uint32_t wBase, uint32_t nWaves, FastMatchBuffer* mBuf)
 {
 	if (blk <= 128) {
-		if (smMajor >= 12) {
-			compute_p2pkh_single_fast_kernel<128, 4><<<grid, blk, smemBytes, st>>>(
-				px, py, prefix, threads, wBase, nWaves, mBuf);
-		}
-		else {
-			compute_p2pkh_single_fast_kernel<128, FAST_MIN_BLOCKS><<<grid, blk, smemBytes, st>>>(
-				px, py, prefix, threads, wBase, nWaves, mBuf);
-		}
+		compute_p2pkh_single_fast_kernel<128, FAST_MIN_BLOCKS><<<grid, blk, smemBytes, st>>>(
+			px, py, prefix, threads, wBase, nWaves, mBuf);
 	}
 	else if (blk <= 256) {
 		compute_p2pkh_single_fast_kernel<256, 2><<<grid, blk, smemBytes, st>>>(
@@ -681,13 +671,13 @@ void GPUEngine::InitFastP2PKH(Secp256K1* secp, const uint32_t* hash160,
 	}
 
 	auto fastKernelMaxBlocks = [&](int blk, size_t smemBytes, int& outBlocks) -> cudaError_t {
-		return queryFastP2PKHMaxBlocks(this->smMajor, blk, smemBytes, outBlocks);
+		return queryFastP2PKHMaxBlocks(blk, smemBytes, outBlocks);
 	};
 
 	auto launchFastKernel = [&](int grid, int blk, size_t smemBytes, cudaStream_t st,
 		uint32_t* px, uint32_t* py, uint4* prefix, uint32_t threads,
 		uint32_t wBase, uint32_t nWaves, FastMatchBuffer* mBuf) {
-		launchFastP2PKHKernel(this->smMajor, grid, blk, smemBytes, st, px, py, prefix, threads, wBase, nWaves, mBuf);
+		launchFastP2PKHKernel(grid, blk, smemBytes, st, px, py, prefix, threads, wBase, nWaves, mBuf);
 	};
 
 	// Upload static generator jump tables: c_FastGx/Gy = (j+1)*G for j=0..FAST_H-1
@@ -800,7 +790,8 @@ void GPUEngine::InitFastP2PKH(Secp256K1* secp, const uint32_t* hash160,
 				Int baseK((uint64_t)0x100000000ULL + (uint64_t)FAST_H);
 				Point baseP = secp->ComputePublicKey(&baseK);
 				uint32_t initBlocks = (uint32_t)((threads + 255) / 256);
-				init_p2pkh_starting_points_kernel<<<initBlocks, 256>>>(
+				size_t initSmem = (size_t)(256 / 32) * 20 * sizeof(int64_t);
+				init_p2pkh_starting_points_kernel<<<initBlocks, 256, initSmem>>>(
 					tPx, tPy, (uint32_t)threads,
 					baseP.x.bits[0], baseP.x.bits[1], baseP.x.bits[2], baseP.x.bits[3],
 					baseP.x.bits[4], baseP.x.bits[5], baseP.x.bits[6], baseP.x.bits[7],
@@ -841,13 +832,13 @@ void GPUEngine::InitFastP2PKH(Secp256K1* secp, const uint32_t* hash160,
 		printf("Auto-tuned    : Grid(%dx%d) -> %.3f GKey/s\n", nbThreadGroup, nbThreadPerGroup, bestGks);
 	}
 	else if (reqGridX == -1) {
-		nbThreadPerGroup = 128;
+		nbThreadPerGroup = (deviceProp.major >= 12) ? 512 : 128;
 		int blocksPerSM = 0;
 		size_t smemBytes = (size_t)(nbThreadPerGroup / 32) * 20 * sizeof(int64_t);
 		if (fastKernelMaxBlocks(nbThreadPerGroup, smemBytes, blocksPerSM) != cudaSuccess || blocksPerSM <= 0) {
-			blocksPerSM = 5;
+			blocksPerSM = (nbThreadPerGroup >= 512) ? 1 : ((nbThreadPerGroup >= 256) ? 2 : FAST_MIN_BLOCKS);
 		}
-		int targetMult = std::max(blocksPerSM + 1, 6);
+		int targetMult = (deviceProp.major >= 12) ? 6 : std::max(blocksPerSM + 1, 6);
 		if (deviceProp.major < 8) targetMult = std::max(blocksPerSM, 4);
 		uint64_t estThreads = (uint64_t)deviceProp.multiProcessorCount * (uint64_t)targetMult * (uint64_t)nbThreadPerGroup;
 		size_t estBytes = estThreads * (8ULL * 8ULL + (size_t)FAST_H * 32ULL);
@@ -923,10 +914,10 @@ void GPUEngine::InitFastP2PKH(Secp256K1* secp, const uint32_t* hash160,
 
 // ----------------------------------------------------------------------------
 
-bool GPUEngine::InitFastRange(Secp256K1* secp, const Int& rangeStart, const Int& rangeEnd, Int& totalWavesOut)
+bool GPUEngine::ComputeFastRangeParams(Secp256K1* secp, const Int& rangeStart, const Int& rangeEnd,
+	Int& totalWavesOut, Point& basePOut, uint32_t& baseIsInfOut) const
 {
 	if (!fastP2PKH) return false;
-	CudaSafeCall(cudaSetDevice(gpuId));
 
 	Int diff((Int*)&rangeEnd);
 	diff.Sub((Int*)&rangeStart);
@@ -945,22 +936,26 @@ bool GPUEngine::InitFastRange(Secp256K1* secp, const Int& rangeStart, const Int&
 		kBase.Mod(&secp->order);
 	}
 
-	uint32_t baseIsInf = kBase.IsZero() ? 1u : 0u;
-	Point baseP;
-	if (!baseIsInf) {
-		baseP = secp->ComputePublicKey(&kBase);
+	baseIsInfOut = kBase.IsZero() ? 1u : 0u;
+	if (!baseIsInfOut) {
+		basePOut = secp->ComputePublicKey(&kBase);
 	}
 	else {
-		baseP.x.SetInt32(0);
-		baseP.y.SetInt32(0);
+		basePOut.x.SetInt32(0);
+		basePOut.y.SetInt32(0);
 	}
+	return true;
+}
 
-	ResetFastMatches(0);
-	ResetFastMatches(1);
+bool GPUEngine::EnqueueFastRangeInit(const Point& baseP, uint32_t baseIsInf)
+{
+	if (!fastP2PKH) return false;
+	CudaSafeCall(cudaSetDevice(gpuId));
 
 	uint32_t initBlock = 256;
 	uint32_t initGrid = (uint32_t)((nbThread + initBlock - 1) / initBlock);
-	init_p2pkh_starting_points_kernel<<<initGrid, initBlock, 0, (cudaStream_t)fastStream>>>(
+	size_t initSmem = (size_t)(initBlock / 32) * 20 * sizeof(int64_t);
+	init_p2pkh_starting_points_kernel<<<initGrid, initBlock, initSmem, (cudaStream_t)fastStream>>>(
 		d_FastPx, d_FastPy, (uint32_t)nbThread,
 		baseP.x.bits[0], baseP.x.bits[1], baseP.x.bits[2], baseP.x.bits[3],
 		baseP.x.bits[4], baseP.x.bits[5], baseP.x.bits[6], baseP.x.bits[7],
@@ -970,10 +965,26 @@ bool GPUEngine::InitFastRange(Secp256K1* secp, const Int& rangeStart, const Int&
 
 	cudaError_t err = cudaGetLastError();
 	if (err != cudaSuccess) {
-		printf("GPUEngine: InitFastRange failed: %s\n", cudaGetErrorString(err));
+		printf("GPUEngine: EnqueueFastRangeInit failed: %s\n", cudaGetErrorString(err));
 		return false;
 	}
 	return true;
+}
+
+bool GPUEngine::InitFastRange(Secp256K1* secp, const Int& rangeStart, const Int& rangeEnd, Int& totalWavesOut)
+{
+	if (!fastP2PKH) return false;
+	CudaSafeCall(cudaSetDevice(gpuId));
+
+	Point baseP;
+	uint32_t baseIsInf = 0u;
+	if (!ComputeFastRangeParams(secp, rangeStart, rangeEnd, totalWavesOut, baseP, baseIsInf)) {
+		return false;
+	}
+
+	ResetFastMatches(0);
+	ResetFastMatches(1);
+	return EnqueueFastRangeInit(baseP, baseIsInf);
 }
 
 // ----------------------------------------------------------------------------
@@ -987,14 +998,14 @@ bool GPUEngine::LaunchFastWavesAsync(int slot, uint32_t waveOffsetBase, uint32_t
 	cudaStream_t stream = (cudaStream_t)fastStream;
 
 	if (guarded) {
-		uint32_t gBlock = (uint32_t)nbThreadPerGroup;
-		uint32_t gGrid = (uint32_t)nbThreadGroup;
+		uint32_t gBlock = 128u;
+		uint32_t gGrid = ((uint32_t)nbThread + gBlock - 1u) / gBlock;
 		compute_p2pkh_single_guarded_kernel<<<gGrid, gBlock, 0, stream>>>(
 			d_FastPx, d_FastPy, (uint32_t)nbThread, waveOffsetBase, numWaves, devBuf);
 	}
 	else {
 		size_t smemBytes = (size_t)(nbThreadPerGroup / 32) * 20 * sizeof(int64_t);
-		launchFastP2PKHKernel(smMajor, nbThreadGroup, nbThreadPerGroup, smemBytes, stream,
+		launchFastP2PKHKernel(nbThreadGroup, nbThreadPerGroup, smemBytes, stream,
 			d_FastPx, d_FastPy, (uint4*)d_FastPrefix, (uint32_t)nbThread, waveOffsetBase, numWaves, devBuf);
 	}
 

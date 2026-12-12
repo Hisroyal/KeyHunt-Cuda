@@ -3,6 +3,7 @@
 
 #include <string>
 #include <vector>
+#include <functional>
 #include "SECP256k1.h"
 #include "Bloom.h"
 #include "GPU/GPUEngine.h"
@@ -90,6 +91,18 @@ private:
 	void getCPUStartingKey(Int& tRangeStart, Int& tRangeEnd, Int& key, Point& startP);
 	void getGPUStartingKeys(Int& tRangeStart, Int& tRangeEnd, int groupSize, int nbThread, Int* keys, Point* p);
 	void RunFastGPURange(GPUEngine* g, int thId, const Int& tRangeStart, const Int& tRangeEnd, bool& shouldExit, bool emitProgress = false);
+#ifdef WITHGPU
+	struct FastRangePrelaunch {
+		bool active;
+		int slot;
+		uint32_t numWaves;
+		Int totalWaves;
+	};
+	void RunFastGPURangePipelined(GPUEngine* g, int thId, const Int& tRangeStart, const Int& tRangeEnd,
+		bool& shouldExit, bool emitProgress,
+		const FastRangePrelaunch* seedIn,
+		const std::function<bool(int freeSlot, FastRangePrelaunch& seedOut)>& prelaunchNext);
+#endif
 
 	int CheckBloomBinary(const uint8_t* _xx, uint32_t K_LENGTH);
 	bool MatchHash(uint32_t* _h);

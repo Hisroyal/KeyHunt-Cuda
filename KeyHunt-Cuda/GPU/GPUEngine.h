@@ -80,6 +80,9 @@ public:
 	// Dedicated compressed BTC single-target P2PKH fast path
 	bool IsFastP2PKH() const;
 	int GetFastGroupSize() const;
+	bool ComputeFastRangeParams(Secp256K1* secp, const Int& rangeStart, const Int& rangeEnd,
+		Int& totalWavesOut, Point& basePOut, uint32_t& baseIsInfOut) const;
+	bool EnqueueFastRangeInit(const Point& baseP, uint32_t baseIsInf);
 	bool InitFastRange(Secp256K1* secp, const Int& rangeStart, const Int& rangeEnd, Int& totalWavesOut);
 	bool LaunchFastWavesAsync(int slot, uint32_t waveOffsetBase, uint32_t numWaves, bool guarded);
 	bool RecordFastEvent(int slot);
