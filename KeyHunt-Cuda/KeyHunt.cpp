@@ -10,6 +10,7 @@
 #include <cmath>
 #include <algorithm>
 #include <iostream>
+#include <sstream>
 #include <cassert>
 #ifndef WIN64
 #include <pthread.h>
@@ -41,6 +42,19 @@ KeyHunt::KeyHunt(const std::string& inputFile, int compMode, int searchMode, int
 	this->rangeDiff2.Set(&this->rangeEnd);
 	this->rangeDiff2.Sub(&this->rangeStart);
 	this->lastrKey = 0;
+	this->endOfSearch = false;
+	this->nbCPUThread = 0;
+	this->nbFoundKey = 0;
+	this->DATA = NULL;
+	this->TOTAL_COUNT = 0;
+	this->BLOOM_N = 0;
+	this->bloom = NULL;
+
+#ifdef WIN64
+	ghMutex = CreateMutex(NULL, FALSE, NULL);
+#else
+	pthread_mutex_init(&ghMutex, NULL);
+#endif
 
 	secp = new Secp256K1();
 	secp->Init();
@@ -146,6 +160,20 @@ KeyHunt::KeyHunt(const std::vector<unsigned char>& hashORxpoint, int compMode, i
 	this->rangeDiff2.Set(&this->rangeEnd);
 	this->rangeDiff2.Sub(&this->rangeStart);
 	this->targetCounter = 1;
+	this->lastrKey = 0;
+	this->endOfSearch = false;
+	this->nbCPUThread = 0;
+	this->nbFoundKey = 0;
+	this->DATA = NULL;
+	this->TOTAL_COUNT = 0;
+	this->BLOOM_N = 0;
+	this->bloom = NULL;
+
+#ifdef WIN64
+	ghMutex = CreateMutex(NULL, FALSE, NULL);
+#else
+	pthread_mutex_init(&ghMutex, NULL);
+#endif
 
 	secp = new Secp256K1();
 	secp->Init();
@@ -202,10 +230,15 @@ void KeyHunt::InitGenratorTable()
 KeyHunt::~KeyHunt()
 {
 	delete secp;
-	if (searchMode == (int)SEARCH_MODE_MA || searchMode == (int)SEARCH_MODE_MX)
+	if ((searchMode == (int)SEARCH_MODE_MA || searchMode == (int)SEARCH_MODE_MX) && bloom)
 		delete bloom;
 	if (DATA)
 		free(DATA);
+#ifdef WIN64
+	if (ghMutex) CloseHandle(ghMutex);
+#else
+	pthread_mutex_destroy(&ghMutex);
+#endif
 }
 
 // ----------------------------------------------------------------------------
@@ -262,6 +295,7 @@ void KeyHunt::output(std::string addr, std::string pAddr, std::string pAddrHex, 
 
 	if (needToClose)
 		fclose(f);
+	fflush(stdout);
 
 #ifdef WIN64
 	ReleaseMutex(ghMutex);
@@ -860,6 +894,167 @@ void KeyHunt::getGPUStartingKeys(Int & tRangeStart, Int & tRangeEnd, int groupSi
 
 }
 
+void KeyHunt::RunFastGPURange(GPUEngine* g, int thId, const Int& tRangeStart, const Int& tRangeEnd, bool& shouldExit, bool emitProgress)
+{
+#ifdef WITHGPU
+	Int totalWaves;
+	if (!g->InitFastRange(secp, tRangeStart, tRangeEnd, totalWaves)) {
+		return;
+	}
+
+	Int W;
+	W.SetInt64((uint64_t)g->GetNbThread() * (uint64_t)g->GetFastGroupSize());
+
+	Int totalKeys((Int*)&tRangeEnd);
+	totalKeys.Sub((Int*)&tRangeStart);
+	totalKeys.AddOne();
+
+	Int orderMinusW(&secp->order);
+	orderMinusW.Sub(&W);
+
+	Int scannedKeys;
+	scannedKeys.SetInt32(0);
+
+	std::string targetAddr = secp->GetAddress(true, (unsigned char*)hash160Keccak);
+	double rangeStartTick = Timer::get_tick();
+	double lastProgressTick = rangeStartTick;
+	uint64_t lastProgressCount = counters[thId];
+
+	struct InFlightSlot {
+		bool active;
+		uint32_t numWaves;
+		Int batchWaveBase;
+	} inflight[2];
+	inflight[0].active = false;
+	inflight[1].active = false;
+
+	auto drainSlot = [&](int s) {
+		if (!inflight[s].active) return;
+		g->SyncFastEvent(s);
+
+		std::vector<Int> matches;
+		g->CollectFastMatches(s, tRangeStart, tRangeEnd, inflight[s].batchWaveBase, matches);
+		for (size_t mi = 0; mi < matches.size(); mi++) {
+			Int& pk = matches[mi];
+			if (pk.IsGreaterOrEqual((Int*)&tRangeStart) && pk.IsLowerOrEqual((Int*)&tRangeEnd)) {
+				if (checkPrivKey(targetAddr, pk, 0, true)) {
+					nbFoundKey++;
+				}
+			}
+		}
+
+		Int addKeys(&W);
+		addKeys.Mult((uint64_t)inflight[s].numWaves);
+		Int remKeys(&totalKeys);
+		remKeys.Sub(&scannedKeys);
+		if (addKeys.IsGreater(&remKeys)) {
+			addKeys.Set(&remKeys);
+		}
+		scannedKeys.Add(&addKeys);
+		counters[thId] += addKeys.bits64[0];
+
+		if (emitProgress) {
+			double now = Timer::get_tick();
+			double dt = now - lastProgressTick;
+			if (dt >= 2.0) {
+				uint64_t deltaKeys = counters[thId] - lastProgressCount;
+				double rateGks = (double)deltaKeys / (dt * 1e9);
+				Int zeroInt;
+				zeroInt.SetInt32(0);
+				double pct = CalcPercantage(scannedKeys, zeroInt, totalKeys);
+				printf("[RANGE_PROGRESS] elapsed=%.2f speed=%.4f GKey/s pct=%.2f found=%d\n",
+					now - rangeStartTick, rateGks, pct, nbFoundKey);
+				fflush(stdout);
+				lastProgressTick = now;
+				lastProgressCount = counters[thId];
+			}
+		}
+
+		if (nbFoundKey >= targetCounter) {
+			endOfSearch = true;
+		}
+		inflight[s].active = false;
+	};
+
+	const uint32_t chunkMaxWaves = 32;
+	Int waveDone;
+	waveDone.SetInt32(0);
+	int nextSlot = 0;
+
+	while (waveDone.IsLower(&totalWaves) && !endOfSearch && !shouldExit) {
+		Int waveMinK(&W);
+		waveMinK.Mult(&waveDone);
+		waveMinK.Add((Int*)&tRangeStart);
+
+		Int waveMaxK(&waveMinK);
+		waveMaxK.Add(&W);
+		waveMaxK.SubOne();
+
+		bool needGuarded = waveMinK.IsLowerOrEqual(&W) || waveMaxK.IsGreaterOrEqual(&orderMinusW);
+		if (needGuarded) {
+			drainSlot(nextSlot ^ 1);
+			drainSlot(nextSlot);
+			if (endOfSearch || shouldExit) break;
+
+			int s = nextSlot;
+			nextSlot ^= 1;
+			g->ResetFastMatches(s);
+			inflight[s].active = true;
+			inflight[s].numWaves = 1;
+			inflight[s].batchWaveBase.Set(&waveDone);
+			if (!g->LaunchFastWavesAsync(s, 0u, 1u, true)) break;
+			g->RecordFastEvent(s);
+			drainSlot(s);
+
+			waveDone.AddOne();
+			continue;
+		}
+
+		Int remWaves(&totalWaves);
+		remWaves.Sub(&waveDone);
+		uint32_t nWaves = chunkMaxWaves;
+		if (remWaves.GetBitLength() <= 32 && remWaves.bits[0] < nWaves) {
+			nWaves = remWaves.bits[0];
+		}
+
+		Int batchMaxK(&W);
+		batchMaxK.Mult((uint64_t)nWaves);
+		batchMaxK.Add(&waveMinK);
+		batchMaxK.SubOne();
+		if (batchMaxK.IsGreaterOrEqual(&orderMinusW)) {
+			nWaves = 1;
+		}
+
+		if (inflight[nextSlot].active) {
+			drainSlot(nextSlot);
+			if (endOfSearch || shouldExit) break;
+		}
+
+		int s = nextSlot;
+		nextSlot ^= 1;
+		g->ResetFastMatches(s);
+		inflight[s].active = true;
+		inflight[s].numWaves = nWaves;
+		inflight[s].batchWaveBase.Set(&waveDone);
+		if (!g->LaunchFastWavesAsync(s, 0u, nWaves, false)) break;
+		g->RecordFastEvent(s);
+
+		waveDone.Add((uint64_t)nWaves);
+
+		int other = s ^ 1;
+		if (inflight[other].active && (g->QueryFastEvent(other) || g->PeekFastMatchCount(other) > 0)) {
+			drainSlot(other);
+		}
+	}
+
+	drainSlot(nextSlot ^ 1);
+	drainSlot(nextSlot);
+	g->SyncFastStream();
+#endif
+}
+
+// ----------------------------------------------------------------------------
+
 void KeyHunt::FindKeyGPU(TH_PARAM * ph)
 {
 
@@ -872,36 +1067,53 @@ void KeyHunt::FindKeyGPU(TH_PARAM * ph)
 	Int tRangeStart = ph->rangeStart;
 	Int tRangeEnd = ph->rangeEnd;
 
-	GPUEngine* g;
-	switch (searchMode) {
-	case (int)SEARCH_MODE_MA:
-	case (int)SEARCH_MODE_MX:
-		g = new GPUEngine(secp, ph->gridSizeX, ph->gridSizeY, ph->gpuId, maxFound, searchMode, compMode, coinType,
-			BLOOM_N, bloom->get_bits(), bloom->get_hashes(), bloom->get_bf(), DATA, TOTAL_COUNT, (rKey != 0));
-		break;
-	case (int)SEARCH_MODE_SA:
-		g = new GPUEngine(secp, ph->gridSizeX, ph->gridSizeY, ph->gpuId, maxFound, searchMode, compMode, coinType,
-			hash160Keccak, (rKey != 0));
-		break;
-	case (int)SEARCH_MODE_SX:
-		g = new GPUEngine(secp, ph->gridSizeX, ph->gridSizeY, ph->gpuId, maxFound, searchMode, compMode, coinType,
-			xpoint, (rKey != 0));
-		break;
-	default:
-		printf("Invalid search mode format");
-		return;
-		break;
+	bool ownEngine = (ph->persistentEngine == NULL);
+	GPUEngine* g = ph->persistentEngine;
+	if (ownEngine) {
+		switch (searchMode) {
+		case (int)SEARCH_MODE_MA:
+		case (int)SEARCH_MODE_MX:
+			g = new GPUEngine(secp, ph->gridSizeX, ph->gridSizeY, ph->gpuId, maxFound, searchMode, compMode, coinType,
+				BLOOM_N, bloom->get_bits(), bloom->get_hashes(), bloom->get_bf(), DATA, TOTAL_COUNT, (rKey != 0));
+			break;
+		case (int)SEARCH_MODE_SA:
+			g = new GPUEngine(secp, ph->gridSizeX, ph->gridSizeY, ph->gpuId, maxFound, searchMode, compMode, coinType,
+				hash160Keccak, (rKey != 0));
+			break;
+		case (int)SEARCH_MODE_SX:
+			g = new GPUEngine(secp, ph->gridSizeX, ph->gridSizeY, ph->gpuId, maxFound, searchMode, compMode, coinType,
+				xpoint, (rKey != 0));
+			break;
+		default:
+			printf("Invalid search mode format");
+			ph->hasStarted = true;
+			ph->isRunning = false;
+			return;
+		}
 	}
 
+	if (ownEngine) {
+		printf("GPU          : %s\n\n", g->deviceName.c_str());
+	}
+
+	counters[thId] = 0;
+
+	if (g->IsFastP2PKH()) {
+		ph->hasStarted = true;
+		ph->rKeyRequest = false;
+		bool dummyStop = false;
+		RunFastGPURange(g, thId, tRangeStart, tRangeEnd, dummyStop);
+		if (ownEngine) {
+			delete g;
+		}
+		ph->isRunning = false;
+		return;
+	}
 
 	int nbThread = g->GetNbThread();
 	Point* p = new Point[nbThread];
 	Int* keys = new Int[nbThread];
 	std::vector<ITEM> found;
-
-	printf("GPU          : %s\n\n", g->deviceName.c_str());
-
-	counters[thId] = 0;
 
 	getGPUStartingKeys(tRangeStart, tRangeEnd, g->GetGroupSize(), nbThread, keys, p);
 	ok = g->SetKeys(p);
@@ -909,7 +1121,7 @@ void KeyHunt::FindKeyGPU(TH_PARAM * ph)
 	ph->hasStarted = true;
 	ph->rKeyRequest = false;
 
-	// GPU Thread
+	// GPU Thread (Legacy modes)
 	while (ok && !endOfSearch) {
 
 		if (ph->rKeyRequest) {
@@ -942,10 +1154,7 @@ void KeyHunt::FindKeyGPU(TH_PARAM * ph)
 			ok = g->LaunchSEARCH_MODE_MX(found, false);
 			for (int i = 0; i < (int)found.size() && !endOfSearch; i++) {
 				ITEM it = found[i];
-				//Point pk;
-				//memcpy((uint32_t*)pk.x.bits, (uint32_t*)it.hash, 8);
-				//string addr = secp->GetAddress(it.mode, pk);
-				if (checkPrivKeyX(/*addr,*/ keys[it.thId], it.incr, it.mode)) {
+				if (checkPrivKeyX(keys[it.thId], it.incr, it.mode)) {
 					nbFoundKey++;
 				}
 			}
@@ -972,10 +1181,7 @@ void KeyHunt::FindKeyGPU(TH_PARAM * ph)
 			ok = g->LaunchSEARCH_MODE_SX(found, false);
 			for (int i = 0; i < (int)found.size() && !endOfSearch; i++) {
 				ITEM it = found[i];
-				//Point pk;
-				//memcpy((uint32_t*)pk.x.bits, (uint32_t*)it.hash, 8);
-				//string addr = secp->GetAddress(it.mode, pk);
-				if (checkPrivKeyX(/*addr,*/ keys[it.thId], it.incr, it.mode)) {
+				if (checkPrivKeyX(keys[it.thId], it.incr, it.mode)) {
 					nbFoundKey++;
 				}
 			}
@@ -995,7 +1201,9 @@ void KeyHunt::FindKeyGPU(TH_PARAM * ph)
 
 	delete[] keys;
 	delete[] p;
-	delete g;
+	if (ownEngine) {
+		delete g;
+	}
 
 #else
 	ph->hasStarted = true;
@@ -1011,12 +1219,13 @@ void KeyHunt::FindKeyGPU(TH_PARAM * ph)
 bool KeyHunt::isAlive(TH_PARAM * p)
 {
 
-	bool isAlive = true;
 	int total = nbCPUThread + nbGPUThread;
-	for (int i = 0; i < total; i++)
-		isAlive = isAlive && p[i].isRunning;
+	for (int i = 0; i < total; i++) {
+		if (p[i].isRunning)
+			return true;
+	}
 
-	return isAlive;
+	return false;
 
 }
 
@@ -1090,58 +1299,94 @@ void KeyHunt::Search(int nbThread, std::vector<int> gpuId, std::vector<int> grid
 	nbGPUThread = (useGpu ? (int)gpuId.size() : 0);
 	nbFoundKey = 0;
 
-	// setup ranges
-	SetupRanges(nbCPUThread + nbGPUThread);
+	int totalWorkers = nbCPUThread + nbGPUThread;
+	if (totalWorkers <= 0) return;
+
+	SetupRanges(totalWorkers);
+
+	// Exact inclusive partitioning of [rangeStart, rangeEnd] across totalWorkers (zero dropped tail keys)
+	Int totalKeys(&rangeEnd);
+	totalKeys.Sub(&rangeStart);
+	totalKeys.AddOne();
+	Int threadsInt;
+	threadsInt.SetInt32(totalWorkers);
+	Int remInt;
+	Int chunk(&totalKeys);
+	chunk.Div(&threadsInt, &remInt);
+	int remCount = (int)remInt.GetInt32();
+	Int curStart(&rangeStart);
 
 	memset(counters, 0, sizeof(counters));
 
 	if (!useGpu)
 		printf("\n");
 
-	TH_PARAM* params = (TH_PARAM*)malloc((nbCPUThread + nbGPUThread) * sizeof(TH_PARAM));
-	memset(params, 0, (nbCPUThread + nbGPUThread) * sizeof(TH_PARAM));
+	TH_PARAM* params = new TH_PARAM[totalWorkers];
+	for (int i = 0; i < totalWorkers; i++) {
+		params[i].obj = this;
+		params[i].isRunning = false;
+		params[i].hasStarted = false;
+		params[i].threadLaunched = false;
+		params[i].rKeyRequest = false;
+		params[i].persistentEngine = NULL;
+	}
 
 	// Launch CPU threads
 	for (int i = 0; i < nbCPUThread; i++) {
-		params[i].obj = this;
 		params[i].threadId = i;
+		Int wSpan(&chunk);
+		if (i < remCount) wSpan.AddOne();
+		if (wSpan.IsZero()) {
+			params[i].hasStarted = true;
+			params[i].isRunning = false;
+			continue;
+		}
+		params[i].rangeStart.Set(&curStart);
+		Int wEnd(&curStart);
+		wEnd.Add(&wSpan);
+		wEnd.SubOne();
+		params[i].rangeEnd.Set(&wEnd);
+		curStart.Add(&wSpan);
 		params[i].isRunning = true;
-
-		params[i].rangeStart.Set(&rangeStart);
-		rangeStart.Add(&rangeDiff);
-		params[i].rangeEnd.Set(&rangeStart);
+		params[i].threadLaunched = true;
 
 #ifdef WIN64
 		DWORD thread_id;
-		CreateThread(NULL, 0, _FindKeyCPU, (void*)(params + i), 0, &thread_id);
-		ghMutex = CreateMutex(NULL, FALSE, NULL);
+		params[i].threadHandle = CreateThread(NULL, 0, _FindKeyCPU, (void*)(params + i), 0, &thread_id);
 #else
-		pthread_t thread_id;
-		pthread_create(&thread_id, NULL, &_FindKeyCPU, (void*)(params + i));
-		ghMutex = PTHREAD_MUTEX_INITIALIZER;
+		pthread_create(&params[i].threadHandle, NULL, &_FindKeyCPU, (void*)(params + i));
 #endif
 	}
 
 	// Launch GPU threads
 	for (int i = 0; i < nbGPUThread; i++) {
-		params[nbCPUThread + i].obj = this;
-		params[nbCPUThread + i].threadId = 0x80L + i;
-		params[nbCPUThread + i].isRunning = true;
-		params[nbCPUThread + i].gpuId = gpuId[i];
-		params[nbCPUThread + i].gridSizeX = gridSize[2 * i];
-		params[nbCPUThread + i].gridSizeY = gridSize[2 * i + 1];
+		int idx = nbCPUThread + i;
+		params[idx].threadId = 0x80L + i;
+		params[idx].gpuId = gpuId[i];
+		params[idx].gridSizeX = gridSize[2 * i];
+		params[idx].gridSizeY = gridSize[2 * i + 1];
 
-		params[nbCPUThread + i].rangeStart.Set(&rangeStart);
-		rangeStart.Add(&rangeDiff);
-		params[nbCPUThread + i].rangeEnd.Set(&rangeStart);
-
+		Int wSpan(&chunk);
+		if (idx < remCount) wSpan.AddOne();
+		if (wSpan.IsZero()) {
+			params[idx].hasStarted = true;
+			params[idx].isRunning = false;
+			continue;
+		}
+		params[idx].rangeStart.Set(&curStart);
+		Int wEnd(&curStart);
+		wEnd.Add(&wSpan);
+		wEnd.SubOne();
+		params[idx].rangeEnd.Set(&wEnd);
+		curStart.Add(&wSpan);
+		params[idx].isRunning = true;
+		params[idx].threadLaunched = true;
 
 #ifdef WIN64
 		DWORD thread_id;
-		CreateThread(NULL, 0, _FindKeyGPU, (void*)(params + (nbCPUThread + i)), 0, &thread_id);
+		params[idx].threadHandle = CreateThread(NULL, 0, _FindKeyGPU, (void*)(params + idx), 0, &thread_id);
 #else
-		pthread_t thread_id;
-		pthread_create(&thread_id, NULL, &_FindKeyGPU, (void*)(params + (nbCPUThread + i)));
+		pthread_create(&params[idx].threadHandle, NULL, &_FindKeyGPU, (void*)(params + idx));
 #endif
 	}
 
@@ -1168,25 +1413,26 @@ void KeyHunt::Search(int nbThread, std::vector<int> gpuId, std::vector<int> grid
 	memset(lastGpukeyRate, 0, sizeof(lastkeyRate));
 
 	// Wait that all threads have started
-	while (!hasStarted(params)) {
-		Timer::SleepMillis(500);
+	while (!hasStarted(params) && !should_exit) {
+		Timer::SleepMillis(10);
 	}
 
 	// Reset timer
 	Timer::Init();
 	t0 = Timer::get_tick();
 	startTime = t0;
-	Int p100;
 	Int ICount;
-	p100.SetInt32(100);
 	double completedPerc = 0;
 	uint64_t rKeyCount = 0;
+	bool isFastSingleTarget = (useGpu && nbCPUThread == 0 && searchMode == (int)SEARCH_MODE_SA &&
+		coinType == (int)COIN_BTC && compMode == (int)SEARCH_COMPRESSED && rKey == 0);
+
 	while (isAlive(params)) {
 
 		int delay = 2000;
-		while (isAlive(params) && delay > 0) {
-			Timer::SleepMillis(500);
-			delay -= 500;
+		while (isAlive(params) && !should_exit && delay > 0) {
+			Timer::SleepMillis(50);
+			delay -= 50;
 		}
 
 		gpuCount = getGPUCount();
@@ -1195,14 +1441,13 @@ void KeyHunt::Search(int nbThread, std::vector<int> gpuId, std::vector<int> grid
 		int completedBits = ICount.GetBitLength();
 		if (rKey <= 0) {
 			completedPerc = CalcPercantage(ICount, rangeStart, rangeDiff2);
-			//ICount.Mult(&p100);
-			//ICount.Div(&this->rangeDiff2);
-			//completedPerc = std::stoi(ICount.GetBase10());
 		}
 
 		t1 = Timer::get_tick();
-		keyRate = (double)(count - lastCount) / (t1 - t0);
-		gpuKeyRate = (double)(gpuCount - lastGPUCount) / (t1 - t0);
+		double dt = t1 - t0;
+		if (dt <= 0.0) dt = 1e-6;
+		keyRate = (double)(count - lastCount) / dt;
+		gpuKeyRate = (double)(gpuCount - lastGPUCount) / dt;
 		lastkeyRate[filterPos % FILTER_SIZE] = keyRate;
 		lastGpukeyRate[filterPos % FILTER_SIZE] = gpuKeyRate;
 		filterPos++;
@@ -1221,7 +1466,7 @@ void KeyHunt::Search(int nbThread, std::vector<int> gpuId, std::vector<int> grid
 		if (isAlive(params)) {
 			memset(timeStr, '\0', 256);
 			printf("\r[%s] [CPU+GPU: %.2f Mk/s] [GPU: %.2f Mk/s] [C: %lf %%] [R: %llu] [T: %s (%d bit)] [F: %d]  ",
-				toTimeStr(t1, timeStr),
+				toTimeStr((int)t1, timeStr),
 				avgKeyRate / 1000000.0,
 				avgGpuKeyRate / 1000000.0,
 				completedPerc,
@@ -1229,10 +1474,10 @@ void KeyHunt::Search(int nbThread, std::vector<int> gpuId, std::vector<int> grid
 				formatThousands(count).c_str(),
 				completedBits,
 				nbFoundKey);
+			fflush(stdout);
 		}
 		if (rKey > 0) {
 			if ((count - lastrKey) > (1000000 * rKey)) {
-				// rKey request
 				rKeyRequest(params);
 				lastrKey = count;
 				rKeyCount++;
@@ -1242,13 +1487,171 @@ void KeyHunt::Search(int nbThread, std::vector<int> gpuId, std::vector<int> grid
 		lastCount = count;
 		lastGPUCount = gpuCount;
 		t0 = t1;
-		if (should_exit || nbFoundKey >= targetCounter || completedPerc > 100.5)
+		if (should_exit || nbFoundKey >= targetCounter || (!isFastSingleTarget && completedPerc > 100.5))
 			endOfSearch = true;
 	}
 
-	free(params);
+	for (int i = 0; i < totalWorkers; i++) {
+		if (params[i].threadLaunched) {
+#ifdef WIN64
+			WaitForSingleObject(params[i].threadHandle, INFINITE);
+			CloseHandle(params[i].threadHandle);
+#else
+			pthread_join(params[i].threadHandle, NULL);
+#endif
+		}
+	}
+
+	delete[] params;
 
 	}
+
+// ----------------------------------------------------------------------------
+
+void KeyHunt::SearchRangeStdin(std::vector<int> gpuId, std::vector<int> gridSize, bool& should_exit)
+{
+#ifdef WITHGPU
+	nbCPUThread = 0;
+	nbGPUThread = (int)gpuId.size();
+	if (nbGPUThread <= 0) {
+		fprintf(stderr, "Error: --range-stdin requires at least one GPU\n");
+		return;
+	}
+
+	std::vector<GPUEngine*> engines(nbGPUThread, NULL);
+	for (int i = 0; i < nbGPUThread; i++) {
+		engines[i] = new GPUEngine(secp, gridSize[2 * i], gridSize[2 * i + 1], gpuId[i],
+			maxFound, searchMode, compMode, coinType, hash160Keccak, (rKey != 0));
+		printf("GPU          : %s\n", engines[i]->deviceName.c_str());
+	}
+	printf("\n");
+	fflush(stdout);
+
+	auto stripHexPrefix = [](std::string s) {
+		if (s.size() >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+			return s.substr(2);
+		}
+		return s;
+	};
+
+	std::string line;
+	while (!should_exit && std::getline(std::cin, line)) {
+		size_t first = line.find_first_not_of(" \t\r\n");
+		if (first == std::string::npos) continue;
+		size_t last = line.find_last_not_of(" \t\r\n");
+		std::string trimmed = line.substr(first, last - first + 1);
+
+		size_t colon = trimmed.find(':');
+		if (colon == std::string::npos) {
+			fprintf(stderr, "[RANGE_ERR] Invalid range format (expected START_HEX:END_HEX): %s\n", trimmed.c_str());
+			continue;
+		}
+
+		std::string startStr = stripHexPrefix(trimmed.substr(0, colon));
+		std::string endStr = stripHexPrefix(trimmed.substr(colon + 1));
+		if (startStr.empty() || endStr.empty()) {
+			fprintf(stderr, "[RANGE_ERR] Empty range endpoint: %s\n", trimmed.c_str());
+			continue;
+		}
+
+		Int rStart, rEnd;
+		rStart.SetBase16(startStr.c_str());
+		rEnd.SetBase16(endStr.c_str());
+		if (rStart.IsZero() || rStart.IsGreater(&rEnd)) {
+			fprintf(stderr, "[RANGE_ERR] Invalid range bounds: %s\n", trimmed.c_str());
+			continue;
+		}
+
+		endOfSearch = false;
+		nbFoundKey = 0;
+		memset(counters, 0, sizeof(counters));
+
+		double t0 = Timer::get_tick();
+
+		if (nbGPUThread == 1 && engines[0]->IsFastP2PKH()) {
+			RunFastGPURange(engines[0], 0x80L, rStart, rEnd, should_exit, true);
+		}
+		else {
+			Int totalKeys(&rEnd);
+			totalKeys.Sub(&rStart);
+			totalKeys.AddOne();
+			Int threadsInt;
+			threadsInt.SetInt32(nbGPUThread);
+			Int remInt;
+			Int chunk(&totalKeys);
+			chunk.Div(&threadsInt, &remInt);
+			int remCount = (int)remInt.GetInt32();
+			Int curStart(&rStart);
+
+			TH_PARAM* params = new TH_PARAM[nbGPUThread];
+			for (int i = 0; i < nbGPUThread; i++) {
+				params[i].obj = this;
+				params[i].threadId = 0x80L + i;
+				params[i].gpuId = gpuId[i];
+				params[i].gridSizeX = gridSize[2 * i];
+				params[i].gridSizeY = gridSize[2 * i + 1];
+				params[i].persistentEngine = engines[i];
+				params[i].rKeyRequest = false;
+
+				Int wSpan(&chunk);
+				if (i < remCount) wSpan.AddOne();
+				if (wSpan.IsZero()) {
+					params[i].hasStarted = true;
+					params[i].isRunning = false;
+					params[i].threadLaunched = false;
+					continue;
+				}
+				params[i].rangeStart.Set(&curStart);
+				Int wEnd(&curStart);
+				wEnd.Add(&wSpan);
+				wEnd.SubOne();
+				params[i].rangeEnd.Set(&wEnd);
+				curStart.Add(&wSpan);
+				params[i].isRunning = true;
+				params[i].hasStarted = false;
+				params[i].threadLaunched = true;
+
+#ifdef WIN64
+				DWORD thread_id;
+				params[i].threadHandle = CreateThread(NULL, 0, _FindKeyGPU, (void*)(params + i), 0, &thread_id);
+#else
+				pthread_create(&params[i].threadHandle, NULL, &_FindKeyGPU, (void*)(params + i));
+#endif
+			}
+
+			for (int i = 0; i < nbGPUThread; i++) {
+				if (params[i].threadLaunched) {
+#ifdef WIN64
+					WaitForSingleObject(params[i].threadHandle, INFINITE);
+					CloseHandle(params[i].threadHandle);
+#else
+					pthread_join(params[i].threadHandle, NULL);
+#endif
+				}
+			}
+			delete[] params;
+		}
+
+		double t1 = Timer::get_tick();
+		double elapsed = t1 - t0;
+		if (elapsed < 1e-6) elapsed = 1e-6;
+		uint64_t totalScanned = getGPUCount();
+		double speedGks = (double)totalScanned / (elapsed * 1e9);
+
+		printf("[RANGE_DONE] %s:%s elapsed=%.6f speed=%.4f found=%d\n",
+			startStr.c_str(), endStr.c_str(), elapsed, speedGks, (nbFoundKey > 0) ? 1 : 0);
+		fflush(stdout);
+	}
+
+	for (int i = 0; i < nbGPUThread; i++) {
+		delete engines[i];
+	}
+#else
+	printf("GPU code not compiled, use -DWITHGPU when compiling.\n");
+#endif
+}
+
+// ----------------------------------------------------------------------------
 
 // ----------------------------------------------------------------------------
 

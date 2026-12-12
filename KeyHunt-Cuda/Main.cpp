@@ -30,7 +30,8 @@ void usage()
 	printf("-b, --both                               : Search both uncompressed or compressed points\n");
 	printf("-g, --gpu                                : Enable GPU calculation\n");
 	printf("--gpui GPU ids: 0,1,...                  : List of GPU(s) to use, default is 0\n");
-	printf("--gpux GPU gridsize: g0x,g0y,g1x,g1y,... : Specify GPU(s) kernel gridsize, default is 8*(Device MP count),128\n");
+	printf("--gpux GPU gridsize: g0x,g0y,... | auto  : Specify GPU(s) kernel gridsize or 'auto' benchmark\n");
+	printf("--range-stdin                            : Persistent stdin mode reading START_HEX:END_HEX lines\n");
 	printf("-t, --thread N                           : Specify number of CPU thread, default is number of core\n");
 	printf("-i, --in FILE                            : Read rmd160 hashes or xpoints from FILE, should be in binary format with sorted\n");
 	printf("-o, --out FILE                           : Write keys to FILE, default: Found.txt\n");
@@ -137,17 +138,27 @@ int parseCoinType(const std::string& s)
 
 // ----------------------------------------------------------------------------
 
+static std::string stripHexPrefix(const std::string& s)
+{
+	if (s.size() >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+		return s.substr(2);
+	}
+	return s;
+}
+
 bool parseRange(const std::string& s, Int& start, Int& end)
 {
 	size_t pos = s.find(':');
 
 	if (pos == std::string::npos) {
-		start.SetBase16(s.c_str());
+		std::string hex = stripHexPrefix(s);
+		if (hex.empty()) return false;
+		start.SetBase16(hex.c_str());
 		end.Set(&start);
 		end.Add(0xFFFFFFFFFFFFULL);
 	}
 	else {
-		std::string left = s.substr(0, pos);
+		std::string left = stripHexPrefix(s.substr(0, pos));
 
 		if (left.length() == 0) {
 			start.SetInt32(1);
@@ -157,18 +168,26 @@ bool parseRange(const std::string& s, Int& start, Int& end)
 		}
 
 		std::string right = s.substr(pos + 1);
+		if (right.empty()) return false;
 
 		if (right[0] == '+') {
+			std::string cntHex = stripHexPrefix(right.substr(1));
+			if (cntHex.empty()) return false;
 			Int t;
-			t.SetBase16(right.substr(1).c_str());
+			t.SetBase16(cntHex.c_str());
 			end.Set(&start);
 			end.Add(&t);
 		}
 		else {
-			end.SetBase16(right.c_str());
+			std::string endHex = stripHexPrefix(right);
+			if (endHex.empty()) return false;
+			end.SetBase16(endHex.c_str());
 		}
 	}
 
+	if (start.IsZero() || start.IsGreater(&end)) {
+		return false;
+	}
 	return true;
 }
 
@@ -177,18 +196,19 @@ BOOL WINAPI CtrlHandler(DWORD fdwCtrlType)
 {
 	switch (fdwCtrlType) {
 	case CTRL_C_EVENT:
-		//printf("\n\nCtrl-C event\n\n");
+	case CTRL_BREAK_EVENT:
+	case CTRL_CLOSE_EVENT:
 		should_exit = true;
 		return TRUE;
 
 	default:
-		return TRUE;
+		return FALSE;
 	}
 }
 #else
 void CtrlHandler(int signum) {
-	printf("\n\nBYE\n");
-	exit(signum);
+	(void)signum;
+	should_exit = true;
 }
 #endif
 
@@ -200,6 +220,8 @@ int main(int argc, char** argv)
 
 	bool gpuEnable = false;
 	bool gpuAutoGrid = true;
+	bool gpuAutoTune = false;
+	bool rangeStdin = false;
 	int compMode = SEARCH_COMPRESSED;
 	vector<int> gpuId = { 0 };
 	vector<int> gridSize;
@@ -246,6 +268,7 @@ int main(int argc, char** argv)
 	parser.add("-m", "--mode", true);
 	parser.add("", "--coin", true);
 	parser.add("", "--range", true);
+	parser.add("", "--range-stdin", false);
 	parser.add("-r", "--rkey", true);
 	parser.add("-v", "--version", false);
 
@@ -288,7 +311,7 @@ int main(int argc, char** argv)
 				return 0;
 			}
 			else if (optArg.equals("-l", "--list")) {
-#ifdef WIN64
+#ifdef WITHGPU
 				GPUEngine::PrintCudaInfo();
 #else
 				printf("GPU code not compiled, use -DWITHGPU when compiling.\n");
@@ -311,8 +334,18 @@ int main(int argc, char** argv)
 			}
 			else if (optArg.equals("", "--gpux")) {
 				string grids = optArg.arg;
-				getInts("--gpux", gridSize, grids, ',');
-				gpuAutoGrid = false;
+				string low = grids;
+				std::transform(low.begin(), low.end(), low.begin(), ::tolower);
+				if (low == "auto") {
+					gpuAutoTune = true;
+					gpuAutoGrid = true;
+					gridSize.clear();
+				}
+				else {
+					getInts("--gpux", gridSize, grids, ',');
+					gpuAutoGrid = false;
+					gpuAutoTune = false;
+				}
 			}
 			else if (optArg.equals("-t", "--thread")) {
 				nbCPUThread = std::stoi(optArg.arg);
@@ -332,7 +365,14 @@ int main(int argc, char** argv)
 			}
 			else if (optArg.equals("", "--range")) {
 				std::string range = optArg.arg;
-				parseRange(range, rangeStart, rangeEnd);
+				if (!parseRange(range, rangeStart, rangeEnd)) {
+					printf("Error: Invalid --range argument: %s\n", range.c_str());
+					usage();
+					return -1;
+				}
+			}
+			else if (optArg.equals("", "--range-stdin")) {
+				rangeStdin = true;
 			}
 			else if (optArg.equals("-r", "--rkey")) {
 				rKey = std::stoull(optArg.arg);
@@ -460,7 +500,7 @@ int main(int argc, char** argv)
 
 	if (gridSize.size() == 0) {
 		for (int i = 0; i < gpuId.size(); i++) {
-			gridSize.push_back(-1);
+			gridSize.push_back(gpuAutoTune ? -2 : -1);
 			gridSize.push_back(128);
 		}
 	}
@@ -470,7 +510,18 @@ int main(int argc, char** argv)
 		return -1;
 	}
 
-	if (rangeStart.GetBitLength() <= 0) {
+	if (rangeStdin) {
+		if (!gpuEnable) {
+			printf("Error: --range-stdin requires GPU mode (-g)\n");
+			usage();
+			return -1;
+		}
+		if (rangeStart.GetBitLength() <= 0) {
+			rangeStart.SetInt32(1);
+			rangeEnd.SetInt32(1);
+		}
+	}
+	else if (rangeStart.GetBitLength() <= 0) {
 		printf("Error: %s\n", "Invalid start range, provide start range at least, end range would be: start range + 0xFFFFFFFFFFFFULL\n");
 		usage();
 		return -1;
@@ -519,7 +570,9 @@ int main(int argc, char** argv)
 
 			}
 		}
-		if (gpuAutoGrid)
+		if (gpuAutoTune)
+			printf(" (Auto tuned)\n");
+		else if (gpuAutoGrid)
 			printf(" (Auto grid size)\n");
 		else
 			printf("\n");
@@ -579,9 +632,13 @@ int main(int argc, char** argv)
 			return 0;
 			break;
 		}
-		v->Search(nbCPUThread, gpuId, gridSize, should_exit);
+		if (rangeStdin)
+			v->SearchRangeStdin(gpuId, gridSize, should_exit);
+		else
+			v->Search(nbCPUThread, gpuId, gridSize, should_exit);
 		delete v;
-		printf("\n\nBYE\n");
+		if (!rangeStdin)
+			printf("\n\nBYE\n");
 		return 0;
 	}
 	else {
@@ -590,6 +647,7 @@ int main(int argc, char** argv)
 	}
 #else
 	signal(SIGINT, CtrlHandler);
+	signal(SIGTERM, CtrlHandler);
 	KeyHunt* v;
 	switch (searchMode) {
 	case (int)SEARCH_MODE_MA:
@@ -607,7 +665,10 @@ int main(int argc, char** argv)
 		return 0;
 		break;
 	}
-	v->Search(nbCPUThread, gpuId, gridSize, should_exit);
+	if (rangeStdin)
+		v->SearchRangeStdin(gpuId, gridSize, should_exit);
+	else
+		v->Search(nbCPUThread, gpuId, gridSize, should_exit);
 	delete v;
 	return 0;
 #endif

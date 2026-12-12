@@ -8,6 +8,8 @@
 #include "GPU/GPUEngine.h"
 #ifdef WIN64
 #include <Windows.h>
+#else
+#include <pthread.h>
 #endif
 
 #define CPU_GRP_SIZE (1024*2)
@@ -19,6 +21,7 @@ typedef struct {
 	int  threadId;
 	bool isRunning;
 	bool hasStarted;
+	bool threadLaunched;
 
 	int  gridSizeX;
 	int  gridSizeY;
@@ -27,6 +30,12 @@ typedef struct {
 	Int rangeStart;
 	Int rangeEnd;
 	bool rKeyRequest;
+	GPUEngine* persistentEngine;
+#ifdef WIN64
+	HANDLE threadHandle;
+#else
+	pthread_t threadHandle;
+#endif
 } TH_PARAM;
 
 
@@ -46,6 +55,7 @@ public:
 	~KeyHunt();
 
 	void Search(int nbThread, std::vector<int> gpuId, std::vector<int> gridSize, bool& should_exit);
+	void SearchRangeStdin(std::vector<int> gpuId, std::vector<int> gridSize, bool& should_exit);
 	void FindKeyCPU(TH_PARAM* p);
 	void FindKeyGPU(TH_PARAM* p);
 
@@ -79,6 +89,7 @@ private:
 
 	void getCPUStartingKey(Int& tRangeStart, Int& tRangeEnd, Int& key, Point& startP);
 	void getGPUStartingKeys(Int& tRangeStart, Int& tRangeEnd, int groupSize, int nbThread, Int* keys, Point* p);
+	void RunFastGPURange(GPUEngine* g, int thId, const Int& tRangeStart, const Int& tRangeEnd, bool& shouldExit, bool emitProgress = false);
 
 	int CheckBloomBinary(const uint8_t* _xx, uint32_t K_LENGTH);
 	bool MatchHash(uint32_t* _h);

@@ -1,13 +1,11 @@
 #---------------------------------------------------------------------
-# Makefile for KeyHunt
-#
-# Author : Jean-Luc PONS
+# Makefile for KeyHunt-Cuda
+# Supports single-arch (CCAP=86), multi-arch (CCAP=86,89,120),
+# or full modern fatbin (ALL_ARCH=1). Parallel safe (make -j$(nproc)).
 
-SRC = Base58.cpp IntGroup.cpp Main.cpp Bloom.cpp Random.cpp \
-      Timer.cpp Int.cpp IntMod.cpp Point.cpp SECP256K1.cpp \
-      KeyHunt.cpp GPU/GPUGenerate.cpp hash/ripemd160.cpp \
-      hash/sha256.cpp hash/sha512.cpp hash/ripemd160_sse.cpp \
-      hash/sha256_sse.cpp hash/keccak160.cpp GmpUtil.cpp CmdParse.cpp
+.PHONY: all clean
+
+all: KeyHunt
 
 OBJDIR = obj
 
@@ -31,65 +29,72 @@ OBJET = $(addprefix $(OBJDIR)/, \
 
 endif
 
-CXX        = g++
-CUDA       = /usr/local/cuda
-CXXCUDA    = /usr/bin/g++
-NVCC       = $(CUDA)/bin/nvcc
-# nvcc requires joint notation w/o dot, i.e. "5.2" -> "52"
-ccap       = $(shell echo $(CCAP) | tr -d '.')
+CXX        ?= g++
+CUDA       ?= /usr/local/cuda
+CXXCUDA    ?= $(CXX)
+NVCC        = $(CUDA)/bin/nvcc
+
+ifdef ALL_ARCH
+CCAP       ?= 86,89,120
+else
+CCAP       ?= 86
+endif
+
+# Normalize CCAP list: strip dots and replace commas with spaces (e.g. "8.6,89,120" -> "86 89 120")
+CCAP_LIST   = $(subst $(comma), ,$(subst .,,$(CCAP)))
+comma      := ,
+LAST_CCAP   = $(lastword $(CCAP_LIST))
+GENCODE_FLAGS = $(foreach arch,$(CCAP_LIST),-gencode=arch=compute_$(arch),code=sm_$(arch)) \
+                -gencode=arch=compute_$(LAST_CCAP),code=compute_$(LAST_CCAP)
 
 ifdef gpu
 ifdef debug
-CXXFLAGS   = -DWITHGPU -m64  -mssse3 -Wno-write-strings -g -I. -I$(CUDA)/include
+CXXFLAGS   = -DWITHGPU -m64 -mssse3 -Wno-write-strings -g -I. -I$(CUDA)/include
+NVCCFLAGS  = -G -maxrregcount=0 -Xptxas -v --compile --compiler-options -fPIC -ccbin $(CXXCUDA) -m64 -g -I$(CUDA)/include $(GENCODE_FLAGS)
 else
-CXXFLAGS   =  -DWITHGPU -m64 -mssse3 -Wno-write-strings -O2 -I. -I$(CUDA)/include
+CXXFLAGS   = -DWITHGPU -m64 -mssse3 -Wno-write-strings -O3 -I. -I$(CUDA)/include
+NVCCFLAGS  = -O3 -maxrregcount=0 -Xptxas -O3,-v,--warn-on-spills --compile --compiler-options -fPIC -ccbin $(CXXCUDA) -m64 -I$(CUDA)/include $(GENCODE_FLAGS)
 endif
 LFLAGS     = -lgmp -lpthread -L$(CUDA)/lib64 -lcudart
 else
 ifdef debug
 CXXFLAGS   = -m64 -mssse3 -Wno-write-strings -g -I. -I$(CUDA)/include
 else
-CXXFLAGS   =  -m64 -mssse3 -Wno-write-strings -O2 -I. -I$(CUDA)/include
+CXXFLAGS   = -m64 -mssse3 -Wno-write-strings -O3 -I. -I$(CUDA)/include
 endif
 LFLAGS     = -lgmp -lpthread
 endif
 
-
 #--------------------------------------------------------------------
 
 ifdef gpu
-ifdef debug
-$(OBJDIR)/GPU/GPUEngine.o: GPU/GPUEngine.cu
-	$(NVCC) -G -maxrregcount=0 --ptxas-options=-v --compile --compiler-options -fPIC -ccbin $(CXXCUDA) -m64 -g -I$(CUDA)/include -gencode=arch=compute_$(ccap),code=sm_$(ccap) -o $(OBJDIR)/GPU/GPUEngine.o -c GPU/GPUEngine.cu
-else
-$(OBJDIR)/GPU/GPUEngine.o: GPU/GPUEngine.cu
-	$(NVCC) -maxrregcount=0 --ptxas-options=-v --compile --compiler-options -fPIC -ccbin $(CXXCUDA) -m64 -O2 -I$(CUDA)/include -gencode=arch=compute_$(ccap),code=sm_$(ccap) -o $(OBJDIR)/GPU/GPUEngine.o -c GPU/GPUEngine.cu
-endif
+$(OBJDIR)/GPU/GPUEngine.o: GPU/GPUEngine.cu GPU/GPUP2PKHFast.cuh GPU/GPUCompute.h GPU/GPUMath.h GPU/GPUHash.h GPU/GPUEngine.h | $(OBJDIR)/GPU
+	$(NVCC) $(NVCCFLAGS) -o $@ -c GPU/GPUEngine.cu
 endif
 
-$(OBJDIR)/%.o : %.cpp
+$(OBJDIR)/GPU/%.o: GPU/%.cpp | $(OBJDIR)/GPU
 	$(CXX) $(CXXFLAGS) -o $@ -c $<
 
-all: KeyHunt
+$(OBJDIR)/hash/%.o: hash/%.cpp | $(OBJDIR)/hash
+	$(CXX) $(CXXFLAGS) -o $@ -c $<
+
+$(OBJDIR)/%.o: %.cpp | $(OBJDIR)
+	$(CXX) $(CXXFLAGS) -o $@ -c $<
 
 KeyHunt: $(OBJET)
 	@echo Making KeyHunt...
 	$(CXX) $(OBJET) $(LFLAGS) -o KeyHunt
 
-$(OBJET): | $(OBJDIR) $(OBJDIR)/GPU $(OBJDIR)/hash
-
 $(OBJDIR):
 	mkdir -p $(OBJDIR)
 
-$(OBJDIR)/GPU: $(OBJDIR)
-	cd $(OBJDIR) &&	mkdir -p GPU
+$(OBJDIR)/GPU:
+	mkdir -p $(OBJDIR)/GPU
 
-$(OBJDIR)/hash: $(OBJDIR)
-	cd $(OBJDIR) &&	mkdir -p hash
+$(OBJDIR)/hash:
+	mkdir -p $(OBJDIR)/hash
 
 clean:
 	@echo Cleaning...
-	@rm -f obj/*.o
-	@rm -f obj/GPU/*.o
-	@rm -f obj/hash/*.o
+	rm -rf $(OBJDIR) KeyHunt
 

@@ -5,7 +5,9 @@
 // ((input - min) * 100) / (max - min)
 double CalcPercantage(Int val, Int start, Int range)
 {
-	//Int val(v);
+	if (range.IsZero()) {
+		return val.IsZero() ? 0.0 : 100.0;
+	}
 	val.Add(&start);
 	mpz_class x(val.GetBase16().c_str(), 16);
 	mpz_class r(range.GetBase16().c_str(), 16);

@@ -1,4 +1,4 @@
-/*
+﻿/*
  * This file is part of the VanitySearch distribution (https://github.com/JeanLucPons/VanitySearch).
  * Copyright (c) 2019 Jean Luc PONS.
  *
@@ -29,6 +29,9 @@
 #include "GPUHash.h"
 #include "GPUBase58.h"
 #include "GPUCompute.h"
+#include "GPUP2PKHFast.cuh"
+#include <algorithm>
+#include <cstring>
 
 // ---------------------------------------------------------------------------------------
 #define CudaSafeCall( err ) __cudaSafeCall( err, __FILE__, __LINE__ )
@@ -161,6 +164,12 @@ int _ConvertSMVer2Cores(int major, int minor)
 		{0x75,  64},
 		{0x80,  64},
 		{0x86, 128},
+		{0x87, 128},
+		{0x89, 128},
+		{0x90, 128},
+		{0xa0, 128},
+		{0xc0, 128}, // Blackwell (SM 12.0: 0xC0)
+		{0xc1, 128},
 		{-1, -1}
 	};
 
@@ -187,10 +196,34 @@ GPUEngine::GPUEngine(Secp256K1* secp, int nbThreadGroup, int nbThreadPerGroup, i
 
 	// Initialise CUDA
 	this->nbThreadPerGroup = nbThreadPerGroup;
+	this->nbThreadGroup = nbThreadGroup;
+	this->gpuId = gpuId;
+	this->smMajor = 0;
+	this->fastP2PKH = false;
 	this->searchMode = searchMode;
 	this->compMode = compMode;
 	this->coinType = coinType;
 	this->rKey = rKey;
+
+	inputHashORxpoint = NULL;
+	inputHashORxpointPinned = NULL;
+	inputBloomLookUp = NULL;
+	inputBloomLookUpPinned = NULL;
+	inputKey = NULL;
+	inputKeyPinned = NULL;
+	outputBuffer = NULL;
+	outputBufferPinned = NULL;
+	__2Gnx = NULL;
+	__2Gny = NULL;
+	_Gx = NULL;
+	_Gy = NULL;
+	d_FastPx = NULL;
+	d_FastPy = NULL;
+	d_FastPrefix = NULL;
+	fastMatchHost[0] = fastMatchHost[1] = NULL;
+	fastMatchDev[0] = fastMatchDev[1] = NULL;
+	fastStream = NULL;
+	fastEvents[0] = fastEvents[1] = NULL;
 
 	this->BLOOM_SIZE = BLOOM_SIZE;
 	this->BLOOM_BITS = BLOOM_BITS;
@@ -214,9 +247,10 @@ GPUEngine::GPUEngine(Secp256K1* secp, int nbThreadGroup, int nbThreadPerGroup, i
 	cudaDeviceProp deviceProp;
 	CudaSafeCall(cudaGetDeviceProperties(&deviceProp, gpuId));
 
-	if (nbThreadGroup == -1)
+	if (nbThreadGroup < 0)
 		nbThreadGroup = deviceProp.multiProcessorCount * 8;
 
+	this->nbThreadGroup = nbThreadGroup;
 	this->nbThread = nbThreadGroup * nbThreadPerGroup;
 	this->maxFound = maxFound;
 	this->outputSize = (maxFound * ITEM_SIZE_A + 4);
@@ -259,7 +293,6 @@ GPUEngine::GPUEngine(Secp256K1* secp, int nbThreadGroup, int nbThreadPerGroup, i
 
 	CudaSafeCall(cudaGetLastError());
 
-	compMode = SEARCH_COMPRESSED;
 	initialised = true;
 
 }
@@ -272,12 +305,50 @@ GPUEngine::GPUEngine(Secp256K1* secp, int nbThreadGroup, int nbThreadPerGroup, i
 
 	// Initialise CUDA
 	this->nbThreadPerGroup = nbThreadPerGroup;
+	this->nbThreadGroup = nbThreadGroup;
+	this->gpuId = gpuId;
+	this->smMajor = 0;
+	this->fastP2PKH = false;
 	this->searchMode = searchMode;
 	this->compMode = compMode;
 	this->coinType = coinType;
 	this->rKey = rKey;
+	this->maxFound = maxFound;
+	this->nbThread = 0;
+	this->outputSize = 0;
+	this->BLOOM_SIZE = 0;
+	this->BLOOM_BITS = 0;
+	this->BLOOM_HASHES = 0;
+	this->DATA = NULL;
+	this->TOTAL_COUNT = 0;
+
+	inputHashORxpoint = NULL;
+	inputHashORxpointPinned = NULL;
+	inputBloomLookUp = NULL;
+	inputBloomLookUpPinned = NULL;
+	inputKey = NULL;
+	inputKeyPinned = NULL;
+	outputBuffer = NULL;
+	outputBufferPinned = NULL;
+	__2Gnx = NULL;
+	__2Gny = NULL;
+	_Gx = NULL;
+	_Gy = NULL;
+	d_FastPx = NULL;
+	d_FastPy = NULL;
+	d_FastPrefix = NULL;
+	fastMatchHost[0] = fastMatchHost[1] = NULL;
+	fastMatchDev[0] = fastMatchDev[1] = NULL;
+	fastStream = NULL;
+	fastEvents[0] = fastEvents[1] = NULL;
 
 	initialised = false;
+
+	if (searchMode == (int)SEARCH_MODE_SA && coinType == (int)COIN_BTC && compMode == (int)SEARCH_COMPRESSED && !rKey) {
+		bool autoTune = (nbThreadGroup == -2);
+		InitFastP2PKH(secp, hashORxpoint, nbThreadGroup, nbThreadPerGroup, gpuId, autoTune);
+		return;
+	}
 
 	int deviceCount = 0;
 	CudaSafeCall(cudaGetDeviceCount(&deviceCount));
@@ -293,9 +364,10 @@ GPUEngine::GPUEngine(Secp256K1* secp, int nbThreadGroup, int nbThreadPerGroup, i
 	cudaDeviceProp deviceProp;
 	CudaSafeCall(cudaGetDeviceProperties(&deviceProp, gpuId));
 
-	if (nbThreadGroup == -1)
+	if (nbThreadGroup < 0)
 		nbThreadGroup = deviceProp.multiProcessorCount * 8;
 
+	this->nbThreadGroup = nbThreadGroup;
 	this->nbThread = nbThreadGroup * nbThreadPerGroup;
 	this->maxFound = maxFound;
 	this->outputSize = (maxFound * ITEM_SIZE_A + 4);
@@ -342,7 +414,6 @@ GPUEngine::GPUEngine(Secp256K1* secp, int nbThreadGroup, int nbThreadPerGroup, i
 
 	CudaSafeCall(cudaGetLastError());
 
-	compMode = SEARCH_COMPRESSED;
 	initialised = true;
 
 }
@@ -457,11 +528,14 @@ void GPUEngine::PrintCudaInfo()
 		CudaSafeCall(cudaSetDevice(i));
 		cudaDeviceProp deviceProp;
 		CudaSafeCall(cudaGetDeviceProperties(&deviceProp, i));
+		int computeMode = 0;
+		CudaSafeCall(cudaDeviceGetAttribute(&computeMode, cudaDevAttrComputeMode, i));
+		if (computeMode < 0 || computeMode > 4) computeMode = 4;
 		printf("GPU #%d %s (%dx%d cores) (Cap %d.%d) (%.1f MB) (%s)\n",
 			i, deviceProp.name, deviceProp.multiProcessorCount,
 			_ConvertSMVer2Cores(deviceProp.major, deviceProp.minor),
 			deviceProp.major, deviceProp.minor, (double)deviceProp.totalGlobalMem / 1048576.0,
-			sComputeMode[deviceProp.computeMode]);
+			sComputeMode[computeMode]);
 	}
 }
 
@@ -469,21 +543,48 @@ void GPUEngine::PrintCudaInfo()
 
 GPUEngine::~GPUEngine()
 {
-	CudaSafeCall(cudaFree(inputKey));
-	if (searchMode == (int)SEARCH_MODE_MA || searchMode == (int)SEARCH_MODE_MX)
-		CudaSafeCall(cudaFree(inputBloomLookUp));
-	else
-		CudaSafeCall(cudaFree(inputHashORxpoint));
+	if (fastP2PKH) {
+		if (fastStream) {
+			cudaStreamSynchronize((cudaStream_t)fastStream);
+		}
+		for (int s = 0; s < 2; s++) {
+			if (fastEvents[s]) {
+				cudaEventDestroy((cudaEvent_t)fastEvents[s]);
+				fastEvents[s] = NULL;
+			}
+			if (fastMatchHost[s]) {
+				cudaFreeHost(fastMatchHost[s]);
+				fastMatchHost[s] = NULL;
+				fastMatchDev[s] = NULL;
+			}
+		}
+		if (fastStream) {
+			cudaStreamDestroy((cudaStream_t)fastStream);
+			fastStream = NULL;
+		}
+		if (d_FastPx) { cudaFree(d_FastPx); d_FastPx = NULL; }
+		if (d_FastPy) { cudaFree(d_FastPy); d_FastPy = NULL; }
+		if (d_FastPrefix) { cudaFree(d_FastPrefix); d_FastPrefix = NULL; }
+		return;
+	}
 
-	CudaSafeCall(cudaFreeHost(outputBufferPinned));
-	CudaSafeCall(cudaFree(outputBuffer));
+	if (inputKey) CudaSafeCall(cudaFree(inputKey));
+	if (searchMode == (int)SEARCH_MODE_MA || searchMode == (int)SEARCH_MODE_MX) {
+		if (inputBloomLookUp) CudaSafeCall(cudaFree(inputBloomLookUp));
+	}
+	else {
+		if (inputHashORxpoint) CudaSafeCall(cudaFree(inputHashORxpoint));
+	}
 
-	CudaSafeCall(cudaFree(__2Gnx));
-	CudaSafeCall(cudaFree(__2Gny));
-	CudaSafeCall(cudaFree(_Gx));
-	CudaSafeCall(cudaFree(_Gy));
+	if (outputBufferPinned) CudaSafeCall(cudaFreeHost(outputBufferPinned));
+	if (outputBuffer) CudaSafeCall(cudaFree(outputBuffer));
 
-	if (rKey)
+	if (__2Gnx) CudaSafeCall(cudaFree(__2Gnx));
+	if (__2Gny) CudaSafeCall(cudaFree(__2Gny));
+	if (_Gx) CudaSafeCall(cudaFree(_Gx));
+	if (_Gy) CudaSafeCall(cudaFree(_Gy));
+
+	if (rKey && inputKeyPinned)
 		CudaSafeCall(cudaFreeHost(inputKeyPinned));
 }
 
@@ -492,6 +593,496 @@ GPUEngine::~GPUEngine()
 int GPUEngine::GetNbThread()
 {
 	return nbThread;
+}
+
+int GPUEngine::GetGridSizeX() const
+{
+	return nbThreadGroup;
+}
+
+int GPUEngine::GetGridSizeY() const
+{
+	return nbThreadPerGroup;
+}
+
+bool GPUEngine::IsFastP2PKH() const
+{
+	return fastP2PKH;
+}
+
+int GPUEngine::GetFastGroupSize() const
+{
+	return FAST_G;
+}
+
+// ----------------------------------------------------------------------------
+
+static cudaError_t queryFastP2PKHMaxBlocks(int smMajor, int blk, size_t smemBytes, int& outBlocks)
+{
+	if (blk <= 128) {
+		if (smMajor >= 12) {
+			return cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+				&outBlocks, compute_p2pkh_single_fast_kernel<128, 4>, blk, smemBytes);
+		}
+		return cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+			&outBlocks, compute_p2pkh_single_fast_kernel<128, FAST_MIN_BLOCKS>, blk, smemBytes);
+	}
+	if (blk <= 256) {
+		return cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+			&outBlocks, compute_p2pkh_single_fast_kernel<256, 2>, blk, smemBytes);
+	}
+	return cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+		&outBlocks, compute_p2pkh_single_fast_kernel<512, 1>, blk, smemBytes);
+}
+
+static void launchFastP2PKHKernel(int smMajor, int grid, int blk, size_t smemBytes, cudaStream_t st,
+	uint32_t* px, uint32_t* py, uint4* prefix, uint32_t threads,
+	uint32_t wBase, uint32_t nWaves, FastMatchBuffer* mBuf)
+{
+	if (blk <= 128) {
+		if (smMajor >= 12) {
+			compute_p2pkh_single_fast_kernel<128, 4><<<grid, blk, smemBytes, st>>>(
+				px, py, prefix, threads, wBase, nWaves, mBuf);
+		}
+		else {
+			compute_p2pkh_single_fast_kernel<128, FAST_MIN_BLOCKS><<<grid, blk, smemBytes, st>>>(
+				px, py, prefix, threads, wBase, nWaves, mBuf);
+		}
+	}
+	else if (blk <= 256) {
+		compute_p2pkh_single_fast_kernel<256, 2><<<grid, blk, smemBytes, st>>>(
+			px, py, prefix, threads, wBase, nWaves, mBuf);
+	}
+	else {
+		compute_p2pkh_single_fast_kernel<512, 1><<<grid, blk, smemBytes, st>>>(
+			px, py, prefix, threads, wBase, nWaves, mBuf);
+	}
+}
+
+void GPUEngine::InitFastP2PKH(Secp256K1* secp, const uint32_t* hash160,
+	int reqGridX, int reqBlockY, int gpuId, bool autoTune)
+{
+	int deviceCount = 0;
+	CudaSafeCall(cudaGetDeviceCount(&deviceCount));
+	if (deviceCount == 0) {
+		printf("GPUEngine: There are no available device(s) that support CUDA\n");
+		return;
+	}
+
+	this->gpuId = gpuId;
+	CudaSafeCall(cudaSetDevice(gpuId));
+
+	cudaDeviceProp deviceProp;
+	CudaSafeCall(cudaGetDeviceProperties(&deviceProp, gpuId));
+	this->smMajor = deviceProp.major;
+
+	if (reqBlockY <= 0 || (reqBlockY % 32) != 0 || reqBlockY > 512) {
+		reqBlockY = 128;
+	}
+
+	auto fastKernelMaxBlocks = [&](int blk, size_t smemBytes, int& outBlocks) -> cudaError_t {
+		return queryFastP2PKHMaxBlocks(this->smMajor, blk, smemBytes, outBlocks);
+	};
+
+	auto launchFastKernel = [&](int grid, int blk, size_t smemBytes, cudaStream_t st,
+		uint32_t* px, uint32_t* py, uint4* prefix, uint32_t threads,
+		uint32_t wBase, uint32_t nWaves, FastMatchBuffer* mBuf) {
+		launchFastP2PKHKernel(this->smMajor, grid, blk, smemBytes, st, px, py, prefix, threads, wBase, nWaves, mBuf);
+	};
+
+	// Upload static generator jump tables: c_FastGx/Gy = (j+1)*G for j=0..FAST_H-1
+	{
+		uint32_t hGx[FAST_H][8];
+		uint32_t hGy[FAST_H][8];
+		Point p = secp->G;
+		for (int j = 0; j < FAST_H; j++) {
+			for (int l = 0; l < 8; l++) {
+				hGx[j][l] = p.x.bits[l];
+				hGy[j][l] = p.y.bits[l];
+			}
+			if (j == 0) {
+				p = secp->DoubleDirect(p);
+			}
+			else if (j + 1 < FAST_H) {
+				p = secp->AddDirect(p, secp->G);
+			}
+		}
+		CudaSafeCall(cudaMemcpyToSymbol(c_FastGx, hGx, sizeof(hGx)));
+		CudaSafeCall(cudaMemcpyToSymbol(c_FastGy, hGy, sizeof(hGy)));
+	}
+
+	// Upload power-of-2 stride table: 2^b * (FAST_G * G)
+	{
+		uint32_t hPowX[FAST_POW2_BITS][8];
+		uint32_t hPowY[FAST_POW2_BITS][8];
+		Int gInt((uint64_t)FAST_G);
+		Point step = secp->ComputePublicKey(&gInt);
+		for (int b = 0; b < FAST_POW2_BITS; b++) {
+			for (int l = 0; l < 8; l++) {
+				hPowX[b][l] = step.x.bits[l];
+				hPowY[b][l] = step.y.bits[l];
+			}
+			if (b + 1 < FAST_POW2_BITS) {
+				step = secp->DoubleDirect(step);
+			}
+		}
+		CudaSafeCall(cudaMemcpyToSymbol(c_FastPow2Gx, hPowX, sizeof(hPowX)));
+		CudaSafeCall(cudaMemcpyToSymbol(c_FastPow2Gy, hPowY, sizeof(hPowY)));
+	}
+
+	// Upload target Hash160 & precomputed RIPEMD-160 h2 early-exit constant
+	{
+		uint32_t hTarget[5];
+		memcpy(hTarget, hash160, 20);
+		uint32_t h2Adj = hTarget[2] - 0x10325476u;
+		CudaSafeCall(cudaMemcpyToSymbol(c_FastTargetH160, hTarget, sizeof(hTarget)));
+		CudaSafeCall(cudaMemcpyToSymbol(c_FastTargetH2Adj, &h2Adj, sizeof(h2Adj)));
+	}
+
+	size_t freeMem = 0, totalMem = 0;
+	CudaSafeCall(cudaMemGetInfo(&freeMem, &totalMem));
+
+	if (autoTune) {
+		const int candBlocks[] = { 128, 256, 512 };
+		const int candMults[] = { 2, 3, 4, 5, 6, 7, 8, 10, 12 };
+		double bestGks = -1.0;
+		int bestGrid = deviceProp.multiProcessorCount * 6;
+		int bestBlock = 128;
+
+		cudaEvent_t evStart, evStop;
+		CudaSafeCall(cudaEventCreate(&evStart));
+		CudaSafeCall(cudaEventCreate(&evStop));
+		printf("Auto-tuning GPU #%d (%s, %d SMs)...\n", gpuId, deviceProp.name, deviceProp.multiProcessorCount);
+
+		for (int bi = 0; bi < 3; bi++) {
+			int blk = candBlocks[bi];
+			size_t smemBytes = (size_t)(blk / 32) * 20 * sizeof(int64_t);
+			int maxActiveBlocks = 0;
+			if (fastKernelMaxBlocks(blk, smemBytes, maxActiveBlocks) != cudaSuccess || maxActiveBlocks <= 0) {
+				continue;
+			}
+
+			for (int mi = 0; mi < 9; mi++) {
+				if (blk == 512 && candMults[mi] > 6) continue;
+				int grid = deviceProp.multiProcessorCount * candMults[mi];
+				uint64_t threads = (uint64_t)grid * (uint64_t)blk;
+				if (threads >= (1ULL << FAST_POW2_BITS)) continue;
+
+				size_t neededBytes =
+					threads * 8ULL * sizeof(uint32_t) * 2ULL +
+					threads * (size_t)FAST_H * 2ULL * sizeof(uint4);
+				if (neededBytes > (freeMem * 2ULL) / 3ULL) continue;
+
+				uint32_t* tPx = NULL;
+				uint32_t* tPy = NULL;
+				uint4* tPrefix = NULL;
+				FastMatchBuffer* tMatch = NULL;
+				if (cudaMalloc((void**)&tPx, threads * 8 * sizeof(uint32_t)) != cudaSuccess ||
+					cudaMalloc((void**)&tPy, threads * 8 * sizeof(uint32_t)) != cudaSuccess ||
+					cudaMalloc((void**)&tPrefix, threads * (size_t)FAST_H * 2 * sizeof(uint4)) != cudaSuccess ||
+					cudaMalloc((void**)&tMatch, sizeof(FastMatchBuffer)) != cudaSuccess) {
+					if (tPx) cudaFree(tPx);
+					if (tPy) cudaFree(tPy);
+					if (tPrefix) cudaFree(tPrefix);
+					if (tMatch) cudaFree(tMatch);
+					cudaGetLastError();
+					continue;
+				}
+				CudaSafeCall(cudaMemset(tMatch, 0, sizeof(FastMatchBuffer)));
+
+				Int wScalar((uint64_t)threads * (uint64_t)FAST_G);
+				Point waveG = secp->ComputePublicKey(&wScalar);
+				uint32_t hWx[8], hWy[8];
+				for (int l = 0; l < 8; l++) { hWx[l] = waveG.x.bits[l]; hWy[l] = waveG.y.bits[l]; }
+				CudaSafeCall(cudaMemcpyToSymbol(c_FastWaveGx, hWx, sizeof(hWx)));
+				CudaSafeCall(cudaMemcpyToSymbol(c_FastWaveGy, hWy, sizeof(hWy)));
+
+				Int baseK((uint64_t)0x100000000ULL + (uint64_t)FAST_H);
+				Point baseP = secp->ComputePublicKey(&baseK);
+				uint32_t initBlocks = (uint32_t)((threads + 255) / 256);
+				init_p2pkh_starting_points_kernel<<<initBlocks, 256>>>(
+					tPx, tPy, (uint32_t)threads,
+					baseP.x.bits[0], baseP.x.bits[1], baseP.x.bits[2], baseP.x.bits[3],
+					baseP.x.bits[4], baseP.x.bits[5], baseP.x.bits[6], baseP.x.bits[7],
+					baseP.y.bits[0], baseP.y.bits[1], baseP.y.bits[2], baseP.y.bits[3],
+					baseP.y.bits[4], baseP.y.bits[5], baseP.y.bits[6], baseP.y.bits[7], 0u);
+
+				launchFastKernel(grid, blk, smemBytes, 0, tPx, tPy, tPrefix, (uint32_t)threads, 0u, 2u, tMatch);
+				CudaSafeCall(cudaEventRecord(evStart));
+				launchFastKernel(grid, blk, smemBytes, 0, tPx, tPy, tPrefix, (uint32_t)threads, 2u, 6u, tMatch);
+				CudaSafeCall(cudaEventRecord(evStop));
+				CudaSafeCall(cudaEventSynchronize(evStop));
+
+				cudaError_t kerr = cudaGetLastError();
+				if (kerr == cudaSuccess) {
+					float ms = 0.0f;
+					CudaSafeCall(cudaEventElapsedTime(&ms, evStart, evStop));
+					if (ms > 0.0f) {
+						double gks = ((double)threads * 6.0 * (double)FAST_G) / ((double)ms * 1e6);
+						if (gks > bestGks) {
+							bestGks = gks;
+							bestGrid = grid;
+							bestBlock = blk;
+						}
+					}
+				}
+
+				cudaFree(tPx);
+				cudaFree(tPy);
+				cudaFree(tPrefix);
+				cudaFree(tMatch);
+			}
+		}
+		CudaSafeCall(cudaEventDestroy(evStart));
+		CudaSafeCall(cudaEventDestroy(evStop));
+
+		nbThreadGroup = bestGrid;
+		nbThreadPerGroup = bestBlock;
+		printf("Auto-tuned    : Grid(%dx%d) -> %.3f GKey/s\n", nbThreadGroup, nbThreadPerGroup, bestGks);
+	}
+	else if (reqGridX == -1) {
+		nbThreadPerGroup = 128;
+		int blocksPerSM = 0;
+		size_t smemBytes = (size_t)(nbThreadPerGroup / 32) * 20 * sizeof(int64_t);
+		if (fastKernelMaxBlocks(nbThreadPerGroup, smemBytes, blocksPerSM) != cudaSuccess || blocksPerSM <= 0) {
+			blocksPerSM = 5;
+		}
+		int targetMult = std::max(blocksPerSM + 1, 6);
+		if (deviceProp.major < 8) targetMult = std::max(blocksPerSM, 4);
+		uint64_t estThreads = (uint64_t)deviceProp.multiProcessorCount * (uint64_t)targetMult * (uint64_t)nbThreadPerGroup;
+		size_t estBytes = estThreads * (8ULL * 8ULL + (size_t)FAST_H * 32ULL);
+		while (targetMult > blocksPerSM && estBytes > (freeMem / 2ULL)) {
+			targetMult--;
+			estThreads = (uint64_t)deviceProp.multiProcessorCount * (uint64_t)targetMult * (uint64_t)nbThreadPerGroup;
+			estBytes = estThreads * (8ULL * 8ULL + (size_t)FAST_H * 32ULL);
+		}
+		nbThreadGroup = deviceProp.multiProcessorCount * targetMult;
+	}
+	else {
+		nbThreadGroup = reqGridX;
+		nbThreadPerGroup = reqBlockY;
+	}
+
+	this->nbThreadGroup = nbThreadGroup;
+	this->nbThreadPerGroup = nbThreadPerGroup;
+	this->nbThread = nbThreadGroup * nbThreadPerGroup;
+	this->outputSize = 0;
+
+	if ((uint64_t)this->nbThread >= (1ULL << FAST_POW2_BITS)) {
+		fprintf(stderr, "GPUEngine: nbThread (%d) exceeds FAST_POW2_BITS capacity (%llu)\n",
+			this->nbThread, (1ULL << FAST_POW2_BITS));
+		exit(-1);
+	}
+
+	// Upload final wave stride constant c_FastWaveGx/y = (nbThread * FAST_G) * G
+	{
+		Int wScalar((uint64_t)this->nbThread * (uint64_t)FAST_G);
+		Point waveG = secp->ComputePublicKey(&wScalar);
+		uint32_t hWx[8], hWy[8];
+		for (int l = 0; l < 8; l++) {
+			hWx[l] = waveG.x.bits[l];
+			hWy[l] = waveG.y.bits[l];
+		}
+		CudaSafeCall(cudaMemcpyToSymbol(c_FastWaveGx, hWx, sizeof(hWx)));
+		CudaSafeCall(cudaMemcpyToSymbol(c_FastWaveGy, hWy, sizeof(hWy)));
+	}
+
+	char tmp[512];
+	sprintf(tmp, "GPU #%d %s (%dx%d cores) Grid(%dx%d) [Fast-P2PKH]",
+		gpuId, deviceProp.name, deviceProp.multiProcessorCount,
+		_ConvertSMVer2Cores(deviceProp.major, deviceProp.minor),
+		nbThreadGroup, nbThreadPerGroup);
+	deviceName = std::string(tmp);
+
+	CudaSafeCall(cudaDeviceSetCacheConfig(cudaFuncCachePreferL1));
+
+	CudaSafeCall(cudaMalloc((void**)&d_FastPx, (size_t)nbThread * 8 * sizeof(uint32_t)));
+	CudaSafeCall(cudaMalloc((void**)&d_FastPy, (size_t)nbThread * 8 * sizeof(uint32_t)));
+	CudaSafeCall(cudaMalloc((void**)&d_FastPrefix, (size_t)nbThread * (size_t)FAST_H * 2 * sizeof(uint4)));
+
+	for (int s = 0; s < 2; s++) {
+		CudaSafeCall(cudaHostAlloc(&fastMatchHost[s], sizeof(FastMatchBuffer), cudaHostAllocMapped));
+		memset(fastMatchHost[s], 0, sizeof(FastMatchBuffer));
+		CudaSafeCall(cudaHostGetDevicePointer(&fastMatchDev[s], fastMatchHost[s], 0));
+	}
+
+	cudaStream_t stream = NULL;
+	CudaSafeCall(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+	fastStream = (void*)stream;
+
+	for (int s = 0; s < 2; s++) {
+		cudaEvent_t evt = NULL;
+		CudaSafeCall(cudaEventCreateWithFlags(&evt, cudaEventDisableTiming));
+		fastEvents[s] = (void*)evt;
+	}
+
+	CudaSafeCall(cudaGetLastError());
+	fastP2PKH = true;
+	initialised = true;
+}
+
+// ----------------------------------------------------------------------------
+
+bool GPUEngine::InitFastRange(Secp256K1* secp, const Int& rangeStart, const Int& rangeEnd, Int& totalWavesOut)
+{
+	if (!fastP2PKH) return false;
+	CudaSafeCall(cudaSetDevice(gpuId));
+
+	Int diff((Int*)&rangeEnd);
+	diff.Sub((Int*)&rangeStart);
+
+	Int W;
+	W.SetInt64((uint64_t)nbThread * (uint64_t)FAST_G);
+
+	Int waves(&diff);
+	waves.Div(&W);
+	waves.AddOne();
+	totalWavesOut.Set(&waves);
+
+	Int kBase((Int*)&rangeStart);
+	kBase.Add((uint64_t)FAST_H);
+	if (kBase.IsGreaterOrEqual(&secp->order)) {
+		kBase.Mod(&secp->order);
+	}
+
+	uint32_t baseIsInf = kBase.IsZero() ? 1u : 0u;
+	Point baseP;
+	if (!baseIsInf) {
+		baseP = secp->ComputePublicKey(&kBase);
+	}
+	else {
+		baseP.x.SetInt32(0);
+		baseP.y.SetInt32(0);
+	}
+
+	ResetFastMatches(0);
+	ResetFastMatches(1);
+
+	uint32_t initBlock = 256;
+	uint32_t initGrid = (uint32_t)((nbThread + initBlock - 1) / initBlock);
+	init_p2pkh_starting_points_kernel<<<initGrid, initBlock, 0, (cudaStream_t)fastStream>>>(
+		d_FastPx, d_FastPy, (uint32_t)nbThread,
+		baseP.x.bits[0], baseP.x.bits[1], baseP.x.bits[2], baseP.x.bits[3],
+		baseP.x.bits[4], baseP.x.bits[5], baseP.x.bits[6], baseP.x.bits[7],
+		baseP.y.bits[0], baseP.y.bits[1], baseP.y.bits[2], baseP.y.bits[3],
+		baseP.y.bits[4], baseP.y.bits[5], baseP.y.bits[6], baseP.y.bits[7],
+		baseIsInf);
+
+	cudaError_t err = cudaGetLastError();
+	if (err != cudaSuccess) {
+		printf("GPUEngine: InitFastRange failed: %s\n", cudaGetErrorString(err));
+		return false;
+	}
+	return true;
+}
+
+// ----------------------------------------------------------------------------
+
+bool GPUEngine::LaunchFastWavesAsync(int slot, uint32_t waveOffsetBase, uint32_t numWaves, bool guarded)
+{
+	if (!fastP2PKH || numWaves == 0) return false;
+	slot &= 1;
+
+	FastMatchBuffer* devBuf = (FastMatchBuffer*)fastMatchDev[slot];
+	cudaStream_t stream = (cudaStream_t)fastStream;
+
+	if (guarded) {
+		uint32_t gBlock = (uint32_t)nbThreadPerGroup;
+		uint32_t gGrid = (uint32_t)nbThreadGroup;
+		compute_p2pkh_single_guarded_kernel<<<gGrid, gBlock, 0, stream>>>(
+			d_FastPx, d_FastPy, (uint32_t)nbThread, waveOffsetBase, numWaves, devBuf);
+	}
+	else {
+		size_t smemBytes = (size_t)(nbThreadPerGroup / 32) * 20 * sizeof(int64_t);
+		launchFastP2PKHKernel(smMajor, nbThreadGroup, nbThreadPerGroup, smemBytes, stream,
+			d_FastPx, d_FastPy, (uint4*)d_FastPrefix, (uint32_t)nbThread, waveOffsetBase, numWaves, devBuf);
+	}
+
+	cudaError_t err = cudaGetLastError();
+	if (err != cudaSuccess) {
+		printf("GPUEngine: LaunchFastWavesAsync failed: %s\n", cudaGetErrorString(err));
+		return false;
+	}
+	return true;
+}
+
+bool GPUEngine::RecordFastEvent(int slot)
+{
+	if (!fastP2PKH) return false;
+	CudaSafeCall(cudaEventRecord((cudaEvent_t)fastEvents[slot & 1], (cudaStream_t)fastStream));
+	return true;
+}
+
+bool GPUEngine::QueryFastEvent(int slot)
+{
+	if (!fastP2PKH) return true;
+	cudaError_t err = cudaEventQuery((cudaEvent_t)fastEvents[slot & 1]);
+	if (err == cudaSuccess) return true;
+	if (err == cudaErrorNotReady) return false;
+	CudaSafeCall(err);
+	return false;
+}
+
+bool GPUEngine::SyncFastEvent(int slot)
+{
+	if (!fastP2PKH) return true;
+	CudaSafeCall(cudaEventSynchronize((cudaEvent_t)fastEvents[slot & 1]));
+	return true;
+}
+
+bool GPUEngine::SyncFastStream()
+{
+	if (!fastP2PKH || !fastStream) return true;
+	CudaSafeCall(cudaStreamSynchronize((cudaStream_t)fastStream));
+	return true;
+}
+
+uint32_t GPUEngine::PeekFastMatchCount(int slot) const
+{
+	if (!fastP2PKH || !fastMatchHost[slot & 1]) return 0u;
+	return ((FastMatchBuffer*)fastMatchHost[slot & 1])->count;
+}
+
+void GPUEngine::ResetFastMatches(int slot)
+{
+	if (!fastP2PKH || !fastMatchHost[slot & 1]) return;
+	((FastMatchBuffer*)fastMatchHost[slot & 1])->count = 0u;
+}
+
+void GPUEngine::CollectFastMatches(int slot, const Int& rangeStart, const Int& rangeEnd,
+	const Int& batchWaveBase, std::vector<Int>& matchedPrivKeys)
+{
+	matchedPrivKeys.clear();
+	if (!fastP2PKH || !fastMatchHost[slot & 1]) return;
+
+	FastMatchBuffer* hostBuf = (FastMatchBuffer*)fastMatchHost[slot & 1];
+	uint32_t cnt = hostBuf->count;
+	if (cnt > (uint32_t)FAST_MAX_MATCHES) {
+		cnt = (uint32_t)FAST_MAX_MATCHES;
+	}
+
+	for (uint32_t i = 0; i < cnt; i++) {
+		FastMatch m = hostBuf->items[i];
+		Int waveNum((Int*)&batchWaveBase);
+		waveNum.Add((uint64_t)m.waveOffset);
+
+		Int grpIdx(&waveNum);
+		grpIdx.Mult((uint64_t)nbThread);
+		grpIdx.Add((uint64_t)m.tid);
+
+		Int keyOffset(&grpIdx);
+		keyOffset.Mult((uint64_t)FAST_G);
+		keyOffset.Add((uint64_t)m.localIdx);
+
+		Int privKey((Int*)&rangeStart);
+		privKey.Add(&keyOffset);
+
+		if (privKey.IsGreaterOrEqual((Int*)&rangeStart) && privKey.IsLowerOrEqual((Int*)&rangeEnd)) {
+			matchedPrivKeys.push_back(privKey);
+		}
+	}
+
+	hostBuf->count = 0u;
 }
 
 // ----------------------------------------------------------------------------
@@ -850,7 +1441,6 @@ bool GPUEngine::LaunchSEARCH_MODE_SX(std::vector<ITEM>& dataFound, bool spinWait
 	for (uint32_t i = 0; i < nbFound; i++) {
 
 		uint32_t* itemPtr = outputBufferPinned + (i * ITEM_SIZE_X32 + 1);
-		uint8_t* pubkey = (uint8_t*)(itemPtr + 2);
 
 		ITEM it;
 		it.thId = itemPtr[0];
@@ -895,6 +1485,7 @@ int GPUEngine::CheckBinary(const uint8_t* _x, int K_LENGTH)
 	}
 	return r;
 }
+
 
 
 

@@ -1,0 +1,1537 @@
+/*
+ * High-Throughput Single-Target Compressed BTC P2PKH CUDA Fast Path
+ *
+ * Architecture:
+ * - Native 32-bit PTX secp256k1 modular arithmetic (8 x uint32_t limbs mod p = 2^256 - 2^32 - 977)
+ * - Warp-cooperative Montgomery batch inversion (__shfl_up_sync / __shfl_down_sync prefix tree)
+ *   with L2-resident SoA prefix staging (uint4 vectorized) and odd symmetric group G = 2*FAST_H + 1
+ * - Lane-0 SMEM-staged ctz-safegcd modular inversion (160 B SMEM/warp, zero warp divergence)
+ * - Specialized fixed-length 33B SHA-256 + 32B RIPEMD-160 with PTX lop3.b32, funnelshift, __byte_perm,
+ *   IADD3 fusion, constant-folded Round 0, and exact 7-round RIPEMD-160 early-exit
+ * - GPU-side starting-point generation via 24-entry power-of-2 generator table in __constant__ memory
+ * - Zero-branch fast kernel for safe waves + exact guarded fallback kernel near 0 / curve order n
+ */
+
+#ifndef GPUP2PKHFAST_CUH
+#define GPUP2PKHFAST_CUH
+
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+#define FAST_H 127
+#define FAST_G (2 * FAST_H + 1)
+#define FAST_POW2_BITS 24
+#define FAST_MAX_MATCHES 64
+
+#ifndef FAST_MIN_BLOCKS
+#define FAST_MIN_BLOCKS 5
+#endif
+
+struct FastMatch {
+	uint32_t tid;
+	uint32_t waveOffset;
+	uint32_t localIdx;
+	uint32_t pad;
+};
+
+struct FastMatchBuffer {
+	volatile uint32_t count;
+	uint32_t pad[3];
+	FastMatch items[FAST_MAX_MATCHES];
+};
+
+// Generator tables & target Hash160 in warp-broadcast __constant__ memory
+__constant__ uint32_t c_FastGx[FAST_H][8];
+__constant__ uint32_t c_FastGy[FAST_H][8];
+__constant__ uint32_t c_FastWaveGx[8];
+__constant__ uint32_t c_FastWaveGy[8];
+__constant__ uint32_t c_FastPow2Gx[FAST_POW2_BITS][8];
+__constant__ uint32_t c_FastPow2Gy[FAST_POW2_BITS][8];
+__constant__ uint32_t c_FastTargetH160[5];
+__constant__ uint32_t c_FastTargetH2Adj;
+
+__constant__ uint32_t c_FastSHA_K[64] = {
+	0x428A2F98u, 0x71374491u, 0xB5C0FBCFu, 0xE9B5DBA5u, 0x3956C25Bu, 0x59F111F1u, 0x923F82A4u, 0xAB1C5ED5u,
+	0xD807AA98u, 0x12835B01u, 0x243185BEu, 0x550C7DC3u, 0x72BE5D74u, 0x80DEB1FEu, 0x9BDC06A7u, 0xC19BF174u,
+	0xE49B69C1u, 0xEFBE4786u, 0x0FC19DC6u, 0x240CA1CCu, 0x2DE92C6Fu, 0x4A7484AAu, 0x5CB0A9DCu, 0x76F988DAu,
+	0x983E5152u, 0xA831C66Du, 0xB00327C8u, 0xBF597FC7u, 0xC6E00BF3u, 0xD5A79147u, 0x06CA6351u, 0x14292967u,
+	0x27B70A85u, 0x2E1B2138u, 0x4D2C6DFCu, 0x53380D13u, 0x650A7354u, 0x766A0ABBu, 0x81C2C92Eu, 0x92722C85u,
+	0xA2BFE8A1u, 0xA81A664Bu, 0xC24B8B70u, 0xC76C51A3u, 0xD192E819u, 0xD6990624u, 0xF40E3585u, 0x106AA070u,
+	0x19A4C116u, 0x1E376C08u, 0x2748774Cu, 0x34B0BCB5u, 0x391C0CB3u, 0x4ED8AA4Au, 0x5B9CCA4Fu, 0x682E6FF3u,
+	0x748F82EEu, 0x78A5636Fu, 0x84C87814u, 0x8CC70208u, 0x90BEFFFAu, 0xA4506CEBu, 0xBEF9A3F7u, 0xC67178F2u
+};
+
+// ---------------------------------------------------------------------------
+// 1. Native 32-bit PTX Field Arithmetic mod p = 2^256 - 2^32 - 977
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ void copy256_u32(uint32_t d[8], const uint32_t s[8]) {
+#pragma unroll
+	for (int i = 0; i < 8; i++) d[i] = s[i];
+}
+
+__device__ __forceinline__ uint32_t field_ge_p_u32(const uint32_t a[8]) {
+	return (uint32_t)(((a[7] & a[6] & a[5] & a[4] & a[3] & a[2]) == 0xFFFFFFFFu) &&
+		((a[1] == 0xFFFFFFFFu) || ((a[1] == 0xFFFFFFFEu) && (a[0] >= 0xFFFFFC2Fu))));
+}
+
+__device__ __forceinline__ void field_normalize_u32(uint32_t r[8]) {
+	uint32_t q0, q1, q2, q3, q4, q5, q6, q7, c;
+	asm(
+		"add.cc.u32  %0, %9,  977;\n\t"
+		"addc.cc.u32 %1, %10, 1;\n\t"
+		"addc.cc.u32 %2, %11, 0;\n\t"
+		"addc.cc.u32 %3, %12, 0;\n\t"
+		"addc.cc.u32 %4, %13, 0;\n\t"
+		"addc.cc.u32 %5, %14, 0;\n\t"
+		"addc.cc.u32 %6, %15, 0;\n\t"
+		"addc.cc.u32 %7, %16, 0;\n\t"
+		"addc.u32    %8, 0,   0;\n\t"
+		: "=&r"(q0), "=&r"(q1), "=&r"(q2), "=&r"(q3), "=&r"(q4), "=&r"(q5), "=&r"(q6), "=&r"(q7), "=&r"(c)
+		: "r"(r[0]), "r"(r[1]), "r"(r[2]), "r"(r[3]), "r"(r[4]), "r"(r[5]), "r"(r[6]), "r"(r[7])
+	);
+	if (c) {
+		r[0] = q0; r[1] = q1; r[2] = q2; r[3] = q3;
+		r[4] = q4; r[5] = q5; r[6] = q6; r[7] = q7;
+	}
+}
+
+__device__ __forceinline__ bool field_is_zero_u32(const uint32_t a[8]) {
+	if ((a[0] | a[1] | a[2] | a[3] | a[4] | a[5] | a[6] | a[7]) == 0u) return true;
+	return ((a[7] & a[6] & a[5] & a[4] & a[3] & a[2]) == 0xFFFFFFFFu) &&
+		(a[1] == 0xFFFFFFFEu) && (a[0] == 0xFFFFFC2Fu);
+}
+
+// Exact modular subtraction for all a, b in [0, 2^256 - 1]
+__device__ __forceinline__ void field_sub_u32(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
+	uint32_t t0, t1, t2, t3, t4, t5, t6, t7, borrow;
+	asm(
+		"sub.cc.u32  %0, %9,  %17;\n\t"
+		"subc.cc.u32 %1, %10, %18;\n\t"
+		"subc.cc.u32 %2, %11, %19;\n\t"
+		"subc.cc.u32 %3, %12, %20;\n\t"
+		"subc.cc.u32 %4, %13, %21;\n\t"
+		"subc.cc.u32 %5, %14, %22;\n\t"
+		"subc.cc.u32 %6, %15, %23;\n\t"
+		"subc.cc.u32 %7, %16, %24;\n\t"
+		"subc.u32    %8, 0, 0;\n\t"
+		: "=&r"(t0), "=&r"(t1), "=&r"(t2), "=&r"(t3), "=&r"(t4), "=&r"(t5), "=&r"(t6), "=&r"(t7), "=&r"(borrow)
+		: "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(a[4]), "r"(a[5]), "r"(a[6]), "r"(a[7]),
+		  "r"(b[0]), "r"(b[1]), "r"(b[2]), "r"(b[3]), "r"(b[4]), "r"(b[5]), "r"(b[6]), "r"(b[7])
+	);
+	uint32_t c0 = borrow & 977u;
+	uint32_t c1 = borrow & 1u;
+	uint32_t borrow2;
+	asm(
+		"sub.cc.u32  %0, %9,  %17;\n\t"
+		"subc.cc.u32 %1, %10, %18;\n\t"
+		"subc.cc.u32 %2, %11, 0;\n\t"
+		"subc.cc.u32 %3, %12, 0;\n\t"
+		"subc.cc.u32 %4, %13, 0;\n\t"
+		"subc.cc.u32 %5, %14, 0;\n\t"
+		"subc.cc.u32 %6, %15, 0;\n\t"
+		"subc.cc.u32 %7, %16, 0;\n\t"
+		"subc.u32    %8, 0, 0;\n\t"
+		: "=&r"(r[0]), "=&r"(r[1]), "=&r"(r[2]), "=&r"(r[3]), "=&r"(r[4]), "=&r"(r[5]), "=&r"(r[6]), "=&r"(r[7]), "=&r"(borrow2)
+		: "r"(t0), "r"(t1), "r"(t2), "r"(t3), "r"(t4), "r"(t5), "r"(t6), "r"(t7), "r"(c0), "r"(c1)
+	);
+	if (borrow2) {
+		asm(
+			"sub.cc.u32  %0, %0, 977;\n\t"
+			"subc.cc.u32 %1, %1, 1;\n\t"
+			"subc.cc.u32 %2, %2, 0;\n\t"
+			"subc.cc.u32 %3, %3, 0;\n\t"
+			"subc.cc.u32 %4, %4, 0;\n\t"
+			"subc.cc.u32 %5, %5, 0;\n\t"
+			"subc.cc.u32 %6, %6, 0;\n\t"
+			"subc.u32    %7, %7, 0;\n\t"
+			: "+r"(r[0]), "+r"(r[1]), "+r"(r[2]), "+r"(r[3]), "+r"(r[4]), "+r"(r[5]), "+r"(r[6]), "+r"(r[7])
+		);
+	}
+}
+
+// Exact modular addition for all a, b in [0, 2^256 - 1]
+__device__ __forceinline__ void field_add_u32(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
+	uint32_t s0, s1, s2, s3, s4, s5, s6, s7, c1;
+	asm(
+		"add.cc.u32  %0, %9,  %17;\n\t"
+		"addc.cc.u32 %1, %10, %18;\n\t"
+		"addc.cc.u32 %2, %11, %19;\n\t"
+		"addc.cc.u32 %3, %12, %20;\n\t"
+		"addc.cc.u32 %4, %13, %21;\n\t"
+		"addc.cc.u32 %5, %14, %22;\n\t"
+		"addc.cc.u32 %6, %15, %23;\n\t"
+		"addc.cc.u32 %7, %16, %24;\n\t"
+		"addc.u32    %8, 0,   0;\n\t"
+		: "=&r"(s0), "=&r"(s1), "=&r"(s2), "=&r"(s3), "=&r"(s4), "=&r"(s5), "=&r"(s6), "=&r"(s7), "=&r"(c1)
+		: "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(a[4]), "r"(a[5]), "r"(a[6]), "r"(a[7]),
+		  "r"(b[0]), "r"(b[1]), "r"(b[2]), "r"(b[3]), "r"(b[4]), "r"(b[5]), "r"(b[6]), "r"(b[7])
+	);
+	uint32_t q0, q1, q2, q3, q4, q5, q6, q7, c2;
+	asm(
+		"add.cc.u32  %0, %9,  977;\n\t"
+		"addc.cc.u32 %1, %10, 1;\n\t"
+		"addc.cc.u32 %2, %11, 0;\n\t"
+		"addc.cc.u32 %3, %12, 0;\n\t"
+		"addc.cc.u32 %4, %13, 0;\n\t"
+		"addc.cc.u32 %5, %14, 0;\n\t"
+		"addc.cc.u32 %6, %15, 0;\n\t"
+		"addc.cc.u32 %7, %16, 0;\n\t"
+		"addc.u32    %8, %17, 0;\n\t"
+		: "=&r"(q0), "=&r"(q1), "=&r"(q2), "=&r"(q3), "=&r"(q4), "=&r"(q5), "=&r"(q6), "=&r"(q7), "=&r"(c2)
+		: "r"(s0), "r"(s1), "r"(s2), "r"(s3), "r"(s4), "r"(s5), "r"(s6), "r"(s7), "r"(c1)
+	);
+	if (c2) {
+		if (c2 > 1u) {
+			asm(
+				"add.cc.u32  %0, %0, 977;\n\t"
+				"addc.cc.u32 %1, %1, 1;\n\t"
+				"addc.cc.u32 %2, %2, 0;\n\t"
+				"addc.cc.u32 %3, %3, 0;\n\t"
+				"addc.cc.u32 %4, %4, 0;\n\t"
+				"addc.cc.u32 %5, %5, 0;\n\t"
+				"addc.cc.u32 %6, %6, 0;\n\t"
+				"addc.u32    %7, %7, 0;\n\t"
+				: "+r"(q0), "+r"(q1), "+r"(q2), "+r"(q3), "+r"(q4), "+r"(q5), "+r"(q6), "+r"(q7)
+			);
+		}
+		r[0] = q0; r[1] = q1; r[2] = q2; r[3] = q3;
+		r[4] = q4; r[5] = q5; r[6] = q6; r[7] = q7;
+	} else {
+		r[0] = s0; r[1] = s1; r[2] = s2; r[3] = s3;
+		r[4] = s4; r[5] = s5; r[6] = s6; r[7] = s7;
+	}
+}
+
+__device__ __forceinline__ void field_neg_u32(uint32_t r[8], const uint32_t a[8]) {
+	const uint32_t z[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+	field_sub_u32(r, z, a);
+}
+
+__device__ __forceinline__ bool field_eq_u32(const uint32_t a[8], const uint32_t b[8]) {
+	uint32_t diff[8];
+	field_sub_u32(diff, a, b);
+	return field_is_zero_u32(diff);
+}
+
+__device__ __forceinline__ void field_mul_u32(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
+	asm(
+		"{\n\t"
+		".reg .u32 s8, s9, s10, s11, s12, s13, s14, s15, t8, t9, c, k;\n\t"
+		"mov.u32 k, 977;\n\t"
+
+		"mul.lo.u32     %0,  %8,  %16;\n\t"
+		"mul.lo.u32     %1,  %9,  %16;\n\t"
+		"mul.lo.u32     %2,  %10, %16;\n\t"
+		"mul.lo.u32     %3,  %11, %16;\n\t"
+		"mul.lo.u32     %4,  %12, %16;\n\t"
+		"mul.lo.u32     %5,  %13, %16;\n\t"
+		"mul.lo.u32     %6,  %14, %16;\n\t"
+		"mul.lo.u32     %7,  %15, %16;\n\t"
+		"mad.hi.cc.u32  %1,  %8,  %16, %1;\n\t"
+		"madc.hi.cc.u32 %2,  %9,  %16, %2;\n\t"
+		"madc.hi.cc.u32 %3,  %10, %16, %3;\n\t"
+		"madc.hi.cc.u32 %4,  %11, %16, %4;\n\t"
+		"madc.hi.cc.u32 %5,  %12, %16, %5;\n\t"
+		"madc.hi.cc.u32 %6,  %13, %16, %6;\n\t"
+		"madc.hi.cc.u32 %7,  %14, %16, %7;\n\t"
+		"madc.hi.u32    s8,  %15, %16, 0;\n\t"
+
+		"mad.lo.cc.u32  %1,  %8,  %17, %1;\n\t"
+		"madc.lo.cc.u32 %2,  %9,  %17, %2;\n\t"
+		"madc.lo.cc.u32 %3,  %10, %17, %3;\n\t"
+		"madc.lo.cc.u32 %4,  %11, %17, %4;\n\t"
+		"madc.lo.cc.u32 %5,  %12, %17, %5;\n\t"
+		"madc.lo.cc.u32 %6,  %13, %17, %6;\n\t"
+		"madc.lo.cc.u32 %7,  %14, %17, %7;\n\t"
+		"madc.lo.cc.u32 s8,  %15, %17, s8;\n\t"
+		"addc.u32       s9,  0,   0;\n\t"
+		"mad.hi.cc.u32  %2,  %8,  %17, %2;\n\t"
+		"madc.hi.cc.u32 %3,  %9,  %17, %3;\n\t"
+		"madc.hi.cc.u32 %4,  %10, %17, %4;\n\t"
+		"madc.hi.cc.u32 %5,  %11, %17, %5;\n\t"
+		"madc.hi.cc.u32 %6,  %12, %17, %6;\n\t"
+		"madc.hi.cc.u32 %7,  %13, %17, %7;\n\t"
+		"madc.hi.cc.u32 s8,  %14, %17, s8;\n\t"
+		"madc.hi.u32    s9,  %15, %17, s9;\n\t"
+
+		"mad.lo.cc.u32  %2,  %8,  %18, %2;\n\t"
+		"madc.lo.cc.u32 %3,  %9,  %18, %3;\n\t"
+		"madc.lo.cc.u32 %4,  %10, %18, %4;\n\t"
+		"madc.lo.cc.u32 %5,  %11, %18, %5;\n\t"
+		"madc.lo.cc.u32 %6,  %12, %18, %6;\n\t"
+		"madc.lo.cc.u32 %7,  %13, %18, %7;\n\t"
+		"madc.lo.cc.u32 s8,  %14, %18, s8;\n\t"
+		"madc.lo.cc.u32 s9,  %15, %18, s9;\n\t"
+		"addc.u32       s10, 0,   0;\n\t"
+		"mad.hi.cc.u32  %3,  %8,  %18, %3;\n\t"
+		"madc.hi.cc.u32 %4,  %9,  %18, %4;\n\t"
+		"madc.hi.cc.u32 %5,  %10, %18, %5;\n\t"
+		"madc.hi.cc.u32 %6,  %11, %18, %6;\n\t"
+		"madc.hi.cc.u32 %7,  %12, %18, %7;\n\t"
+		"madc.hi.cc.u32 s8,  %13, %18, s8;\n\t"
+		"madc.hi.cc.u32 s9,  %14, %18, s9;\n\t"
+		"madc.hi.u32    s10, %15, %18, s10;\n\t"
+
+		"mad.lo.cc.u32  %3,  %8,  %19, %3;\n\t"
+		"madc.lo.cc.u32 %4,  %9,  %19, %4;\n\t"
+		"madc.lo.cc.u32 %5,  %10, %19, %5;\n\t"
+		"madc.lo.cc.u32 %6,  %11, %19, %6;\n\t"
+		"madc.lo.cc.u32 %7,  %12, %19, %7;\n\t"
+		"madc.lo.cc.u32 s8,  %13, %19, s8;\n\t"
+		"madc.lo.cc.u32 s9,  %14, %19, s9;\n\t"
+		"madc.lo.cc.u32 s10, %15, %19, s10;\n\t"
+		"addc.u32       s11, 0,   0;\n\t"
+		"mad.hi.cc.u32  %4,  %8,  %19, %4;\n\t"
+		"madc.hi.cc.u32 %5,  %9,  %19, %5;\n\t"
+		"madc.hi.cc.u32 %6,  %10, %19, %6;\n\t"
+		"madc.hi.cc.u32 %7,  %11, %19, %7;\n\t"
+		"madc.hi.cc.u32 s8,  %12, %19, s8;\n\t"
+		"madc.hi.cc.u32 s9,  %13, %19, s9;\n\t"
+		"madc.hi.cc.u32 s10, %14, %19, s10;\n\t"
+		"madc.hi.u32    s11, %15, %19, s11;\n\t"
+
+		"mad.lo.cc.u32  %4,  %8,  %20, %4;\n\t"
+		"madc.lo.cc.u32 %5,  %9,  %20, %5;\n\t"
+		"madc.lo.cc.u32 %6,  %10, %20, %6;\n\t"
+		"madc.lo.cc.u32 %7,  %11, %20, %7;\n\t"
+		"madc.lo.cc.u32 s8,  %12, %20, s8;\n\t"
+		"madc.lo.cc.u32 s9,  %13, %20, s9;\n\t"
+		"madc.lo.cc.u32 s10, %14, %20, s10;\n\t"
+		"madc.lo.cc.u32 s11, %15, %20, s11;\n\t"
+		"addc.u32       s12, 0,   0;\n\t"
+		"mad.hi.cc.u32  %5,  %8,  %20, %5;\n\t"
+		"madc.hi.cc.u32 %6,  %9,  %20, %6;\n\t"
+		"madc.hi.cc.u32 %7,  %10, %20, %7;\n\t"
+		"madc.hi.cc.u32 s8,  %11, %20, s8;\n\t"
+		"madc.hi.cc.u32 s9,  %12, %20, s9;\n\t"
+		"madc.hi.cc.u32 s10, %13, %20, s10;\n\t"
+		"madc.hi.cc.u32 s11, %14, %20, s11;\n\t"
+		"madc.hi.u32    s12, %15, %20, s12;\n\t"
+
+		"mad.lo.cc.u32  %5,  %8,  %21, %5;\n\t"
+		"madc.lo.cc.u32 %6,  %9,  %21, %6;\n\t"
+		"madc.lo.cc.u32 %7,  %10, %21, %7;\n\t"
+		"madc.lo.cc.u32 s8,  %11, %21, s8;\n\t"
+		"madc.lo.cc.u32 s9,  %12, %21, s9;\n\t"
+		"madc.lo.cc.u32 s10, %13, %21, s10;\n\t"
+		"madc.lo.cc.u32 s11, %14, %21, s11;\n\t"
+		"madc.lo.cc.u32 s12, %15, %21, s12;\n\t"
+		"addc.u32       s13, 0,   0;\n\t"
+		"mad.hi.cc.u32  %6,  %8,  %21, %6;\n\t"
+		"madc.hi.cc.u32 %7,  %9,  %21, %7;\n\t"
+		"madc.hi.cc.u32 s8,  %10, %21, s8;\n\t"
+		"madc.hi.cc.u32 s9,  %11, %21, s9;\n\t"
+		"madc.hi.cc.u32 s10, %12, %21, s10;\n\t"
+		"madc.hi.cc.u32 s11, %13, %21, s11;\n\t"
+		"madc.hi.cc.u32 s12, %14, %21, s12;\n\t"
+		"madc.hi.u32    s13, %15, %21, s13;\n\t"
+
+		"mad.lo.cc.u32  %6,  %8,  %22, %6;\n\t"
+		"madc.lo.cc.u32 %7,  %9,  %22, %7;\n\t"
+		"madc.lo.cc.u32 s8,  %10, %22, s8;\n\t"
+		"madc.lo.cc.u32 s9,  %11, %22, s9;\n\t"
+		"madc.lo.cc.u32 s10, %12, %22, s10;\n\t"
+		"madc.lo.cc.u32 s11, %13, %22, s11;\n\t"
+		"madc.lo.cc.u32 s12, %14, %22, s12;\n\t"
+		"madc.lo.cc.u32 s13, %15, %22, s13;\n\t"
+		"addc.u32       s14, 0,   0;\n\t"
+		"mad.hi.cc.u32  %7,  %8,  %22, %7;\n\t"
+		"madc.hi.cc.u32 s8,  %9,  %22, s8;\n\t"
+		"madc.hi.cc.u32 s9,  %10, %22, s9;\n\t"
+		"madc.hi.cc.u32 s10, %11, %22, s10;\n\t"
+		"madc.hi.cc.u32 s11, %12, %22, s11;\n\t"
+		"madc.hi.cc.u32 s12, %13, %22, s12;\n\t"
+		"madc.hi.cc.u32 s13, %14, %22, s13;\n\t"
+		"madc.hi.u32    s14, %15, %22, s14;\n\t"
+
+		"mad.lo.cc.u32  %7,  %8,  %23, %7;\n\t"
+		"madc.lo.cc.u32 s8,  %9,  %23, s8;\n\t"
+		"madc.lo.cc.u32 s9,  %10, %23, s9;\n\t"
+		"madc.lo.cc.u32 s10, %11, %23, s10;\n\t"
+		"madc.lo.cc.u32 s11, %12, %23, s11;\n\t"
+		"madc.lo.cc.u32 s12, %13, %23, s12;\n\t"
+		"madc.lo.cc.u32 s13, %14, %23, s13;\n\t"
+		"madc.lo.cc.u32 s14, %15, %23, s14;\n\t"
+		"addc.u32       s15, 0,   0;\n\t"
+		"mad.hi.cc.u32  s8,  %8,  %23, s8;\n\t"
+		"madc.hi.cc.u32 s9,  %9,  %23, s9;\n\t"
+		"madc.hi.cc.u32 s10, %10, %23, s10;\n\t"
+		"madc.hi.cc.u32 s11, %11, %23, s11;\n\t"
+		"madc.hi.cc.u32 s12, %12, %23, s12;\n\t"
+		"madc.hi.cc.u32 s13, %13, %23, s13;\n\t"
+		"madc.hi.cc.u32 s14, %14, %23, s14;\n\t"
+		"madc.hi.u32    s15, %15, %23, s15;\n\t"
+
+		"mad.lo.cc.u32  %0, s8,  k, %0;\n\t"
+		"madc.lo.cc.u32 %1, s9,  k, %1;\n\t"
+		"madc.lo.cc.u32 %2, s10, k, %2;\n\t"
+		"madc.lo.cc.u32 %3, s11, k, %3;\n\t"
+		"madc.lo.cc.u32 %4, s12, k, %4;\n\t"
+		"madc.lo.cc.u32 %5, s13, k, %5;\n\t"
+		"madc.lo.cc.u32 %6, s14, k, %6;\n\t"
+		"madc.lo.cc.u32 %7, s15, k, %7;\n\t"
+		"addc.u32       t8, 0,   0;\n\t"
+
+		"mad.hi.cc.u32  %1, s8,  k, %1;\n\t"
+		"madc.hi.cc.u32 %2, s9,  k, %2;\n\t"
+		"madc.hi.cc.u32 %3, s10, k, %3;\n\t"
+		"madc.hi.cc.u32 %4, s11, k, %4;\n\t"
+		"madc.hi.cc.u32 %5, s12, k, %5;\n\t"
+		"madc.hi.cc.u32 %6, s13, k, %6;\n\t"
+		"madc.hi.cc.u32 %7, s14, k, %7;\n\t"
+		"madc.hi.cc.u32 t8, s15, k, t8;\n\t"
+		"addc.u32       t9, 0,   0;\n\t"
+
+		"add.cc.u32     %1, %1, s8;\n\t"
+		"addc.cc.u32    %2, %2, s9;\n\t"
+		"addc.cc.u32    %3, %3, s10;\n\t"
+		"addc.cc.u32    %4, %4, s11;\n\t"
+		"addc.cc.u32    %5, %5, s12;\n\t"
+		"addc.cc.u32    %6, %6, s13;\n\t"
+		"addc.cc.u32    %7, %7, s14;\n\t"
+		"addc.cc.u32    t8, t8, s15;\n\t"
+		"addc.u32       t9, t9, 0;\n\t"
+
+		"mad.lo.cc.u32  %0, t8, k, %0;\n\t"
+		"madc.hi.cc.u32 %1, t8, k, %1;\n\t"
+		"addc.cc.u32    %2, %2, t9;\n\t"
+		"addc.cc.u32    %3, %3, 0;\n\t"
+		"addc.cc.u32    %4, %4, 0;\n\t"
+		"addc.cc.u32    %5, %5, 0;\n\t"
+		"addc.cc.u32    %6, %6, 0;\n\t"
+		"addc.cc.u32    %7, %7, 0;\n\t"
+		"addc.u32       c,  0,  0;\n\t"
+
+		"add.cc.u32     %1, %1, t8;\n\t"
+		"addc.cc.u32    %2, %2, 0;\n\t"
+		"addc.cc.u32    %3, %3, 0;\n\t"
+		"addc.cc.u32    %4, %4, 0;\n\t"
+		"addc.cc.u32    %5, %5, 0;\n\t"
+		"addc.cc.u32    %6, %6, 0;\n\t"
+		"addc.cc.u32    %7, %7, 0;\n\t"
+		"addc.u32       c,  c,  0;\n\t"
+
+		"mad.lo.cc.u32  %1, t9, k, %1;\n\t"
+		"addc.cc.u32    %2, %2, 0;\n\t"
+		"addc.cc.u32    %3, %3, 0;\n\t"
+		"addc.cc.u32    %4, %4, 0;\n\t"
+		"addc.cc.u32    %5, %5, 0;\n\t"
+		"addc.cc.u32    %6, %6, 0;\n\t"
+		"addc.cc.u32    %7, %7, 0;\n\t"
+		"addc.u32       c,  c,  0;\n\t"
+
+		"mad.lo.cc.u32  %0, c, k, %0;\n\t"
+		"addc.cc.u32    %1, %1, c;\n\t"
+		"addc.cc.u32    %2, %2, 0;\n\t"
+		"addc.cc.u32    %3, %3, 0;\n\t"
+		"addc.cc.u32    %4, %4, 0;\n\t"
+		"addc.cc.u32    %5, %5, 0;\n\t"
+		"addc.cc.u32    %6, %6, 0;\n\t"
+		"addc.cc.u32    %7, %7, 0;\n\t"
+		"addc.u32       c,  0,  0;\n\t"
+
+		"mad.lo.cc.u32  %0, c, k, %0;\n\t"
+		"addc.cc.u32    %1, %1, c;\n\t"
+		"addc.u32       %2, %2, 0;\n\t"
+		"}\n\t"
+		: "=&r"(r[0]), "=&r"(r[1]), "=&r"(r[2]), "=&r"(r[3]), "=&r"(r[4]), "=&r"(r[5]), "=&r"(r[6]), "=&r"(r[7])
+		: "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(a[4]), "r"(a[5]), "r"(a[6]), "r"(a[7]),
+		  "r"(b[0]), "r"(b[1]), "r"(b[2]), "r"(b[3]), "r"(b[4]), "r"(b[5]), "r"(b[6]), "r"(b[7])
+	);
+}
+
+__device__ __forceinline__ void field_sqr_u32(uint32_t r[8], const uint32_t a[8]) {
+	asm(
+		"{\n\t"
+		".reg .u32 s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, t8, t9, c, k, hi;\n\t"
+		"mov.u32 k, 977;\n\t"
+
+		"mul.lo.u32     s1, %8,  %9;\n\t"
+		"mul.hi.u32     s2, %8,  %9;\n\t"
+		"mul.lo.u32     s3, %8,  %11;\n\t"
+		"mul.hi.u32     s4, %8,  %11;\n\t"
+		"mul.lo.u32     s5, %8,  %13;\n\t"
+		"mul.hi.u32     s6, %8,  %13;\n\t"
+		"mul.lo.u32     s7, %8,  %15;\n\t"
+		"mul.hi.u32     s8, %8,  %15;\n\t"
+
+		"mad.lo.cc.u32  s2, %8,  %10, s2;\n\t"
+		"madc.hi.cc.u32 s3, %8,  %10, s3;\n\t"
+		"madc.lo.cc.u32 s4, %8,  %12, s4;\n\t"
+		"madc.hi.cc.u32 s5, %8,  %12, s5;\n\t"
+		"madc.lo.cc.u32 s6, %8,  %14, s6;\n\t"
+		"madc.hi.cc.u32 s7, %8,  %14, s7;\n\t"
+		"addc.u32       s8, s8,  0;\n\t"
+
+		"mad.lo.cc.u32  s3, %9,  %10, s3;\n\t"
+		"madc.hi.cc.u32 s4, %9,  %10, s4;\n\t"
+		"madc.lo.cc.u32 s5, %9,  %12, s5;\n\t"
+		"madc.hi.cc.u32 s6, %9,  %12, s6;\n\t"
+		"madc.lo.cc.u32 s7, %9,  %14, s7;\n\t"
+		"madc.hi.cc.u32 s8, %9,  %14, s8;\n\t"
+		"addc.u32       s9, 0,   0;\n\t"
+
+		"mad.lo.cc.u32  s4, %9,  %11, s4;\n\t"
+		"madc.hi.cc.u32 s5, %9,  %11, s5;\n\t"
+		"madc.lo.cc.u32 s6, %9,  %13, s6;\n\t"
+		"madc.hi.cc.u32 s7, %9,  %13, s7;\n\t"
+		"madc.lo.cc.u32 s8, %9,  %15, s8;\n\t"
+		"madc.hi.u32    s9, %9,  %15, s9;\n\t"
+
+		"mad.lo.cc.u32  s5,  %10, %11, s5;\n\t"
+		"madc.hi.cc.u32 s6,  %10, %11, s6;\n\t"
+		"madc.lo.cc.u32 s7,  %10, %13, s7;\n\t"
+		"madc.hi.cc.u32 s8,  %10, %13, s8;\n\t"
+		"madc.lo.cc.u32 s9,  %10, %15, s9;\n\t"
+		"madc.hi.u32    s10, %10, %15, 0;\n\t"
+
+		"mad.lo.cc.u32  s6,  %10, %12, s6;\n\t"
+		"madc.hi.cc.u32 s7,  %10, %12, s7;\n\t"
+		"madc.lo.cc.u32 s8,  %10, %14, s8;\n\t"
+		"madc.hi.cc.u32 s9,  %10, %14, s9;\n\t"
+		"addc.u32       s10, s10, 0;\n\t"
+
+		"mad.lo.cc.u32  s7,  %11, %12, s7;\n\t"
+		"madc.hi.cc.u32 s8,  %11, %12, s8;\n\t"
+		"madc.lo.cc.u32 s9,  %11, %14, s9;\n\t"
+		"madc.hi.cc.u32 s10, %11, %14, s10;\n\t"
+		"addc.u32       s11, 0,   0;\n\t"
+
+		"mad.lo.cc.u32  s8,  %11, %13, s8;\n\t"
+		"madc.hi.cc.u32 s9,  %11, %13, s9;\n\t"
+		"madc.lo.cc.u32 s10, %11, %15, s10;\n\t"
+		"madc.hi.u32    s11, %11, %15, s11;\n\t"
+
+		"mad.lo.cc.u32  s9,  %12, %13, s9;\n\t"
+		"madc.hi.cc.u32 s10, %12, %13, s10;\n\t"
+		"madc.lo.cc.u32 s11, %12, %15, s11;\n\t"
+		"madc.hi.u32    s12, %12, %15, 0;\n\t"
+
+		"mad.lo.cc.u32  s10, %12, %14, s10;\n\t"
+		"madc.hi.cc.u32 s11, %12, %14, s11;\n\t"
+		"addc.u32       s12, s12, 0;\n\t"
+
+		"mad.lo.cc.u32  s11, %13, %14, s11;\n\t"
+		"madc.hi.cc.u32 s12, %13, %14, s12;\n\t"
+		"addc.u32       s13, 0,   0;\n\t"
+
+		"mad.lo.cc.u32  s12, %13, %15, s12;\n\t"
+		"madc.hi.u32    s13, %13, %15, s13;\n\t"
+
+		"mad.lo.cc.u32  s13, %14, %15, s13;\n\t"
+		"madc.hi.u32    s14, %14, %15, 0;\n\t"
+
+		"add.cc.u32     s1,  s1,  s1;\n\t"
+		"addc.cc.u32    s2,  s2,  s2;\n\t"
+		"addc.cc.u32    s3,  s3,  s3;\n\t"
+		"addc.cc.u32    s4,  s4,  s4;\n\t"
+		"addc.cc.u32    s5,  s5,  s5;\n\t"
+		"addc.cc.u32    s6,  s6,  s6;\n\t"
+		"addc.cc.u32    s7,  s7,  s7;\n\t"
+		"addc.cc.u32    s8,  s8,  s8;\n\t"
+		"addc.cc.u32    s9,  s9,  s9;\n\t"
+		"addc.cc.u32    s10, s10, s10;\n\t"
+		"addc.cc.u32    s11, s11, s11;\n\t"
+		"addc.cc.u32    s12, s12, s12;\n\t"
+		"addc.cc.u32    s13, s13, s13;\n\t"
+		"addc.cc.u32    s14, s14, s14;\n\t"
+		"addc.u32       s15, 0,   0;\n\t"
+
+		"mul.lo.u32     %0,  %8,  %8;\n\t"
+		"mul.hi.u32     hi,  %8,  %8;\n\t"
+		"add.cc.u32     %1,  s1,  hi;\n\t"
+		"madc.lo.cc.u32 %2,  %9,  %9,  s2;\n\t"
+		"madc.hi.cc.u32 %3,  %9,  %9,  s3;\n\t"
+		"madc.lo.cc.u32 %4,  %10, %10, s4;\n\t"
+		"madc.hi.cc.u32 %5,  %10, %10, s5;\n\t"
+		"madc.lo.cc.u32 %6,  %11, %11, s6;\n\t"
+		"madc.hi.cc.u32 %7,  %11, %11, s7;\n\t"
+		"madc.lo.cc.u32 s8,  %12, %12, s8;\n\t"
+		"madc.hi.cc.u32 s9,  %12, %12, s9;\n\t"
+		"madc.lo.cc.u32 s10, %13, %13, s10;\n\t"
+		"madc.hi.cc.u32 s11, %13, %13, s11;\n\t"
+		"madc.lo.cc.u32 s12, %14, %14, s12;\n\t"
+		"madc.hi.cc.u32 s13, %14, %14, s13;\n\t"
+		"madc.lo.cc.u32 s14, %15, %15, s14;\n\t"
+		"madc.hi.u32    s15, %15, %15, s15;\n\t"
+
+		"mad.lo.cc.u32  %0, s8,  k, %0;\n\t"
+		"madc.lo.cc.u32 %1, s9,  k, %1;\n\t"
+		"madc.lo.cc.u32 %2, s10, k, %2;\n\t"
+		"madc.lo.cc.u32 %3, s11, k, %3;\n\t"
+		"madc.lo.cc.u32 %4, s12, k, %4;\n\t"
+		"madc.lo.cc.u32 %5, s13, k, %5;\n\t"
+		"madc.lo.cc.u32 %6, s14, k, %6;\n\t"
+		"madc.lo.cc.u32 %7, s15, k, %7;\n\t"
+		"addc.u32       t8, 0,   0;\n\t"
+
+		"mad.hi.cc.u32  %1, s8,  k, %1;\n\t"
+		"madc.hi.cc.u32 %2, s9,  k, %2;\n\t"
+		"madc.hi.cc.u32 %3, s10, k, %3;\n\t"
+		"madc.hi.cc.u32 %4, s11, k, %4;\n\t"
+		"madc.hi.cc.u32 %5, s12, k, %5;\n\t"
+		"madc.hi.cc.u32 %6, s13, k, %6;\n\t"
+		"madc.hi.cc.u32 %7, s14, k, %7;\n\t"
+		"madc.hi.cc.u32 t8, s15, k, t8;\n\t"
+		"addc.u32       t9, 0,   0;\n\t"
+
+		"add.cc.u32     %1, %1, s8;\n\t"
+		"addc.cc.u32    %2, %2, s9;\n\t"
+		"addc.cc.u32    %3, %3, s10;\n\t"
+		"addc.cc.u32    %4, %4, s11;\n\t"
+		"addc.cc.u32    %5, %5, s12;\n\t"
+		"addc.cc.u32    %6, %6, s13;\n\t"
+		"addc.cc.u32    %7, %7, s14;\n\t"
+		"addc.cc.u32    t8, t8, s15;\n\t"
+		"addc.u32       t9, t9, 0;\n\t"
+
+		"mad.lo.cc.u32  %0, t8, k, %0;\n\t"
+		"madc.hi.cc.u32 %1, t8, k, %1;\n\t"
+		"addc.cc.u32    %2, %2, t9;\n\t"
+		"addc.cc.u32    %3, %3, 0;\n\t"
+		"addc.cc.u32    %4, %4, 0;\n\t"
+		"addc.cc.u32    %5, %5, 0;\n\t"
+		"addc.cc.u32    %6, %6, 0;\n\t"
+		"addc.cc.u32    %7, %7, 0;\n\t"
+		"addc.u32       c,  0,  0;\n\t"
+
+		"add.cc.u32     %1, %1, t8;\n\t"
+		"addc.cc.u32    %2, %2, 0;\n\t"
+		"addc.cc.u32    %3, %3, 0;\n\t"
+		"addc.cc.u32    %4, %4, 0;\n\t"
+		"addc.cc.u32    %5, %5, 0;\n\t"
+		"addc.cc.u32    %6, %6, 0;\n\t"
+		"addc.cc.u32    %7, %7, 0;\n\t"
+		"addc.u32       c,  c,  0;\n\t"
+
+		"mad.lo.cc.u32  %1, t9, k, %1;\n\t"
+		"addc.cc.u32    %2, %2, 0;\n\t"
+		"addc.cc.u32    %3, %3, 0;\n\t"
+		"addc.cc.u32    %4, %4, 0;\n\t"
+		"addc.cc.u32    %5, %5, 0;\n\t"
+		"addc.cc.u32    %6, %6, 0;\n\t"
+		"addc.cc.u32    %7, %7, 0;\n\t"
+		"addc.u32       c,  c,  0;\n\t"
+
+		"mad.lo.cc.u32  %0, c, k, %0;\n\t"
+		"addc.cc.u32    %1, %1, c;\n\t"
+		"addc.cc.u32    %2, %2, 0;\n\t"
+		"addc.cc.u32    %3, %3, 0;\n\t"
+		"addc.cc.u32    %4, %4, 0;\n\t"
+		"addc.cc.u32    %5, %5, 0;\n\t"
+		"addc.cc.u32    %6, %6, 0;\n\t"
+		"addc.cc.u32    %7, %7, 0;\n\t"
+		"addc.u32       c,  0,  0;\n\t"
+
+		"mad.lo.cc.u32  %0, c, k, %0;\n\t"
+		"addc.cc.u32    %1, %1, c;\n\t"
+		"addc.u32       %2, %2, 0;\n\t"
+		"}\n\t"
+		: "=&r"(r[0]), "=&r"(r[1]), "=&r"(r[2]), "=&r"(r[3]), "=&r"(r[4]), "=&r"(r[5]), "=&r"(r[6]), "=&r"(r[7])
+		: "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(a[4]), "r"(a[5]), "r"(a[6]), "r"(a[7])
+	);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Bernstein-Yang ctz-Safegcd Modular Inversion (Lane-0 SMEM + Local)
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ void fast_smad128(int64_t& lo, int64_t& hi, int64_t a, int64_t b) {
+	asm("mad.lo.cc.s64 %0, %2, %3, %0;\n\tmadc.hi.s64 %1, %2, %3, %1;\n\t" : "+l"(lo), "+l"(hi) : "l"(a), "l"(b));
+}
+
+__device__ __forceinline__ void fast_sshr128_62(int64_t& lo, int64_t& hi) {
+	lo = (int64_t)(((uint64_t)lo >> 62) | ((uint64_t)hi << 2));
+	hi = hi >> 62;
+}
+
+__device__ __forceinline__ uint32_t fast_ctz64(uint64_t x) {
+	uint32_t n;
+	asm("{\n\t.reg .u64 tmp;\n\tbrev.b64 tmp, %1;\n\tclz.b64 %0, tmp;\n\t}" : "=r"(n) : "l"(x));
+	return n;
+}
+
+__device__ __forceinline__ void modinv_safegcd_core(uint32_t out[8], const uint32_t in_raw[8], int64_t* s) {
+	const uint64_t M62 = (1ULL << 62) - 1ULL;
+	const int64_t P0 = 0x3FFFFFFEFFFFFC2FLL;
+	const int64_t P4 = 0xFFLL;
+	const uint64_t MM62 = 0xD838091DD2253531ULL & M62;
+
+	uint32_t in_u32[8];
+	copy256_u32(in_u32, in_raw);
+	field_normalize_u32(in_u32);
+
+	if ((in_u32[0] | in_u32[1] | in_u32[2] | in_u32[3] |
+	     in_u32[4] | in_u32[5] | in_u32[6] | in_u32[7]) == 0u) {
+#pragma unroll
+		for (int i = 0; i < 8; i++) out[i] = 0u;
+		return;
+	}
+
+	uint64_t in0 = ((uint64_t)in_u32[1] << 32) | in_u32[0];
+	uint64_t in1 = ((uint64_t)in_u32[3] << 32) | in_u32[2];
+	uint64_t in2 = ((uint64_t)in_u32[5] << 32) | in_u32[4];
+	uint64_t in3 = ((uint64_t)in_u32[7] << 32) | in_u32[6];
+
+	s[0] = P0; s[1] = (int64_t)M62; s[2] = (int64_t)M62; s[3] = (int64_t)M62; s[4] = P4;
+	s[5] = (int64_t)(in0 & M62);
+	s[6] = (int64_t)(((in0 >> 62) | (in1 << 2)) & M62);
+	s[7] = (int64_t)(((in1 >> 60) | (in2 << 4)) & M62);
+	s[8] = (int64_t)(((in2 >> 58) | (in3 << 6)) & M62);
+	s[9] = (int64_t)(in3 >> 56);
+#pragma unroll
+	for (int i = 0; i < 5; i++) {
+		s[10 + i] = 0;
+		s[15 + i] = (i == 0) ? 1 : 0;
+	}
+
+	int64_t delta = 1;
+	while ((s[5] | s[6] | s[7] | s[8] | s[9]) != 0) {
+		uint64_t f0 = (uint64_t)s[0], g0 = (uint64_t)s[5];
+		int64_t u = 1, v = 0, q = 0, r = 1;
+		uint32_t rem = 62;
+		while (true) {
+			uint32_t zeros = fast_ctz64(g0 | (1ULL << rem));
+			g0 >>= zeros; u <<= zeros; v <<= zeros;
+			delta += (int64_t)zeros; rem -= zeros;
+			if (rem == 0) break;
+
+			bool swap = (delta > 0);
+			uint64_t fs = swap ? g0 : f0, gs = swap ? (0ULL - f0) : g0;
+			int64_t us = swap ? q : u, vs = swap ? r : v;
+			int64_t qs = swap ? -u : q, rs = swap ? -v : r;
+			delta = (swap ? -delta : delta) + 1;
+			g0 = (gs + fs) >> 1; q = qs + us; r = rs + vs;
+			f0 = fs; u = us << 1; v = vs << 1;
+			rem--;
+			if (rem == 0) break;
+		}
+
+		{
+			int64_t cf_lo = 0, cf_hi = 0, cg_lo = 0, cg_hi = 0;
+			fast_smad128(cf_lo, cf_hi, u, s[0]); fast_smad128(cf_lo, cf_hi, v, s[5]);
+			fast_smad128(cg_lo, cg_hi, q, s[0]); fast_smad128(cg_lo, cg_hi, r, s[5]);
+			fast_sshr128_62(cf_lo, cf_hi); fast_sshr128_62(cg_lo, cg_hi);
+#pragma unroll 1
+			for (int i = 1; i < 5; i++) {
+				int64_t fi = s[i], gi = s[5 + i];
+				fast_smad128(cf_lo, cf_hi, u, fi); fast_smad128(cf_lo, cf_hi, v, gi);
+				s[i - 1] = (int64_t)((uint64_t)cf_lo & M62); fast_sshr128_62(cf_lo, cf_hi);
+				fast_smad128(cg_lo, cg_hi, q, fi); fast_smad128(cg_lo, cg_hi, r, gi);
+				s[5 + i - 1] = (int64_t)((uint64_t)cg_lo & M62); fast_sshr128_62(cg_lo, cg_hi);
+			}
+			s[4] = cf_lo; s[9] = cg_lo;
+		}
+
+		{
+			int64_t sd = s[14] >> 63, se = s[19] >> 63;
+			int64_t md = (u & sd) + (v & se);
+			int64_t me = (q & sd) + (r & se);
+
+			int64_t cd_lo = 0, cd_hi = 0, ce_lo = 0, ce_hi = 0;
+			int64_t d0 = s[10], e0 = s[15];
+			fast_smad128(cd_lo, cd_hi, u, d0); fast_smad128(cd_lo, cd_hi, v, e0); fast_smad128(cd_lo, cd_hi, md, P0);
+			fast_smad128(ce_lo, ce_hi, q, d0); fast_smad128(ce_lo, ce_hi, r, e0); fast_smad128(ce_lo, ce_hi, me, P0);
+
+			int64_t kd = (int64_t)(((uint64_t)cd_lo * MM62) & M62);
+			int64_t ke = (int64_t)(((uint64_t)ce_lo * MM62) & M62);
+			md += kd; me += ke;
+			fast_smad128(cd_lo, cd_hi, kd, P0); fast_smad128(ce_lo, ce_hi, ke, P0);
+			fast_sshr128_62(cd_lo, cd_hi); fast_sshr128_62(ce_lo, ce_hi);
+
+#pragma unroll 1
+			for (int i = 1; i < 5; i++) {
+				int64_t di = s[10 + i], ei = s[15 + i];
+				int64_t pi = (i == 4) ? P4 : (int64_t)M62;
+				fast_smad128(cd_lo, cd_hi, u, di); fast_smad128(cd_lo, cd_hi, v, ei); fast_smad128(cd_lo, cd_hi, md, pi);
+				s[10 + i - 1] = (int64_t)((uint64_t)cd_lo & M62); fast_sshr128_62(cd_lo, cd_hi);
+				fast_smad128(ce_lo, ce_hi, q, di); fast_smad128(ce_lo, ce_hi, r, ei); fast_smad128(ce_lo, ce_hi, me, pi);
+				s[15 + i - 1] = (int64_t)((uint64_t)ce_lo & M62); fast_sshr128_62(ce_lo, ce_hi);
+			}
+			s[14] = cd_lo; s[19] = ce_lo;
+		}
+	}
+
+	for (int k = 0; k < 2; k++) {
+		int64_t neg = s[14] >> 63;
+		s[10] += neg & P0;
+		s[11] += neg & (int64_t)M62;
+		s[12] += neg & (int64_t)M62;
+		s[13] += neg & (int64_t)M62;
+		s[14] += neg & P4;
+		for (int i = 0; i < 4; i++) { s[10 + i + 1] += s[10 + i] >> 62; s[10 + i] &= M62; }
+	}
+
+	uint64_t v0 = (uint64_t)s[10], v1 = (uint64_t)s[11], v2 = (uint64_t)s[12], v3 = (uint64_t)s[13], v4 = (uint64_t)s[14];
+	uint64_t r0 = v0 | (v1 << 62);
+	uint64_t r1 = (v1 >> 2) | (v2 << 60);
+	uint64_t r2 = (v2 >> 4) | (v3 << 58);
+	uint64_t r3 = (v3 >> 6) | (v4 << 56);
+	uint32_t res[8] = {
+		(uint32_t)r0, (uint32_t)(r0 >> 32),
+		(uint32_t)r1, (uint32_t)(r1 >> 32),
+		(uint32_t)r2, (uint32_t)(r2 >> 32),
+		(uint32_t)r3, (uint32_t)(r3 >> 32)
+	};
+	field_normalize_u32(res);
+	if (s[4] < 0) field_neg_u32(out, res);
+	else copy256_u32(out, res);
+}
+
+__device__ __forceinline__ void modinv_safegcd_smem_u32(uint32_t out[8], const uint32_t in_raw[8], int64_t* warp_smem) {
+	modinv_safegcd_core(out, in_raw, warp_smem);
+}
+
+__device__ __noinline__ void modinv_safegcd_local_u32(uint32_t out[8], const uint32_t in_raw[8]) {
+	int64_t s[20];
+	modinv_safegcd_core(out, in_raw, s);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Specialized Fixed-Length 33B SHA-256 + 32B RIPEMD-160 (PTX + 7R Early-Exit)
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ uint32_t fast_rotr32(uint32_t x, uint32_t n) { return __funnelshift_r(x, x, n); }
+__device__ __forceinline__ uint32_t fast_rotl32(uint32_t x, uint32_t n) { return __funnelshift_l(x, x, n); }
+__device__ __forceinline__ uint32_t fast_lop3_ch(uint32_t x, uint32_t y, uint32_t z)   { uint32_t r; asm("lop3.b32 %0, %1, %2, %3, 0xCA;" : "=r"(r) : "r"(x), "r"(y), "r"(z)); return r; }
+__device__ __forceinline__ uint32_t fast_lop3_maj(uint32_t x, uint32_t y, uint32_t z)  { uint32_t r; asm("lop3.b32 %0, %1, %2, %3, 0xE8;" : "=r"(r) : "r"(x), "r"(y), "r"(z)); return r; }
+__device__ __forceinline__ uint32_t fast_lop3_xor3(uint32_t a, uint32_t b, uint32_t c) { uint32_t r; asm("lop3.b32 %0, %1, %2, %3, 0x96;" : "=r"(r) : "r"(a), "r"(b), "r"(c)); return r; }
+
+__device__ __forceinline__ uint32_t fast_sha_S0(uint32_t x) { return fast_lop3_xor3(fast_rotr32(x, 2), fast_rotr32(x, 13), fast_rotr32(x, 22)); }
+__device__ __forceinline__ uint32_t fast_sha_S1(uint32_t x) { return fast_lop3_xor3(fast_rotr32(x, 6), fast_rotr32(x, 11), fast_rotr32(x, 25)); }
+__device__ __forceinline__ uint32_t fast_sha_s0(uint32_t x) { return fast_lop3_xor3(fast_rotr32(x, 7), fast_rotr32(x, 18), x >> 3); }
+__device__ __forceinline__ uint32_t fast_sha_s1(uint32_t x) { return fast_lop3_xor3(fast_rotr32(x, 17), fast_rotr32(x, 19), x >> 10); }
+
+__device__ __forceinline__ uint32_t fast_rmd_f1(uint32_t x, uint32_t y, uint32_t z) { return fast_lop3_xor3(x, y, z); }
+__device__ __forceinline__ uint32_t fast_rmd_f2(uint32_t x, uint32_t y, uint32_t z) { return fast_lop3_ch(x, y, z); }
+__device__ __forceinline__ uint32_t fast_rmd_f3(uint32_t x, uint32_t y, uint32_t z) { uint32_t r; asm("lop3.b32 %0, %1, %2, %3, 0x59;" : "=r"(r) : "r"(x), "r"(y), "r"(z)); return r; }
+__device__ __forceinline__ uint32_t fast_rmd_f4(uint32_t x, uint32_t y, uint32_t z) { uint32_t r; asm("lop3.b32 %0, %1, %2, %3, 0xE4;" : "=r"(r) : "r"(x), "r"(y), "r"(z)); return r; }
+__device__ __forceinline__ uint32_t fast_rmd_f5(uint32_t x, uint32_t y, uint32_t z) { uint32_t r; asm("lop3.b32 %0, %1, %2, %3, 0x2D;" : "=r"(r) : "r"(x), "r"(y), "r"(z)); return r; }
+
+#define FAST_SHA_STEP_K(a, b, c, d, e, f, g, h, k, w) do { \
+	uint32_t t1 = (h) + (w) + (k) + fast_sha_S1(e) + fast_lop3_ch(e, f, g); \
+	uint32_t t2 = fast_sha_S0(a) + fast_lop3_maj(a, b, c); \
+	(d) += t1; \
+	(h) = t1 + t2; \
+} while(0)
+
+#define FAST_SHA_STEP_K0(a, b, c, d, e, f, g, h, k) do { \
+	uint32_t t1 = (h) + fast_sha_S1(e) + (k) + fast_lop3_ch(e, f, g); \
+	uint32_t t2 = fast_sha_S0(a) + fast_lop3_maj(a, b, c); \
+	(d) += t1; \
+	(h) = t1 + t2; \
+} while(0)
+
+#define FAST_RMD_STEP_XK(a, b, c, d, e, fexpr, x, k, r) do { \
+	(a) = fast_rotl32((a) + (x) + (k) + (fexpr), (r)) + (e); \
+	(c) = fast_rotl32((c), 10); \
+} while(0)
+
+#define FAST_RMD_STEP_KONLY(a, b, c, d, e, fexpr, k, r) do { \
+	(a) = fast_rotl32((a) + (fexpr) + (k), (r)) + (e); \
+	(c) = fast_rotl32((c), 10); \
+} while(0)
+
+#define FAST_RMD_STEP_XONLY(a, b, c, d, e, fexpr, x, r) do { \
+	(a) = fast_rotl32((a) + (x) + (fexpr), (r)) + (e); \
+	(c) = fast_rotl32((c), 10); \
+} while(0)
+
+#define FAST_RMD_STEP_ZERO(a, b, c, d, e, fexpr, r) do { \
+	(a) = fast_rotl32((a) + (fexpr), (r)) + (e); \
+	(c) = fast_rotl32((c), 10); \
+} while(0)
+
+__device__ __forceinline__ bool check_comp_p2pkh_u32(const uint32_t px[8], uint32_t isOdd) {
+	uint32_t x0, x1, x2, x3, x4, x5, x6, x7;
+	{
+		uint32_t w0 = __byte_perm(px[7], 0x02u + isOdd, 0x4321);
+		uint32_t w1 = __byte_perm(px[7], px[6], 0x0765);
+		uint32_t w2 = __byte_perm(px[6], px[5], 0x0765);
+		uint32_t w3 = __byte_perm(px[5], px[4], 0x0765);
+		uint32_t w4 = __byte_perm(px[4], px[3], 0x0765);
+		uint32_t w5 = __byte_perm(px[3], px[2], 0x0765);
+		uint32_t w6 = __byte_perm(px[2], px[1], 0x0765);
+		uint32_t w7 = __byte_perm(px[1], px[0], 0x0765);
+		uint32_t w8 = __byte_perm(px[0], 0x80u, 0x0456);
+
+		uint32_t a = 0x6a09e667u, b = 0xbb67ae85u, c = 0x3c6ef372u, d = 0xa54ff53au;
+		uint32_t e = 0x510e527fu, f = 0x9b05688cu, g = 0x1f83d9abu, h = 0x5be0cd19u;
+
+		{
+			uint32_t t1 = w0 + 0xF377ED68u;
+			d += t1;
+			h = t1 + 0x08909AE5u;
+		}
+		FAST_SHA_STEP_K (h, a, b, c, d, e, f, g, 0x71374491u, w1);
+		FAST_SHA_STEP_K (g, h, a, b, c, d, e, f, 0xB5C0FBCFu, w2);
+		FAST_SHA_STEP_K (f, g, h, a, b, c, d, e, 0xE9B5DBA5u, w3);
+		FAST_SHA_STEP_K (e, f, g, h, a, b, c, d, 0x3956C25Bu, w4);
+		FAST_SHA_STEP_K (d, e, f, g, h, a, b, c, 0x59F111F1u, w5);
+		FAST_SHA_STEP_K (c, d, e, f, g, h, a, b, 0x923F82A4u, w6);
+		FAST_SHA_STEP_K (b, c, d, e, f, g, h, a, 0xAB1C5ED5u, w7);
+		FAST_SHA_STEP_K (a, b, c, d, e, f, g, h, 0xD807AA98u, w8);
+		FAST_SHA_STEP_K0(h, a, b, c, d, e, f, g, 0x12835B01u);
+		FAST_SHA_STEP_K0(g, h, a, b, c, d, e, f, 0x243185BEu);
+		FAST_SHA_STEP_K0(f, g, h, a, b, c, d, e, 0x550C7DC3u);
+		FAST_SHA_STEP_K0(e, f, g, h, a, b, c, d, 0x72BE5D74u);
+		FAST_SHA_STEP_K0(d, e, f, g, h, a, b, c, 0x80DEB1FEu);
+		FAST_SHA_STEP_K0(c, d, e, f, g, h, a, b, 0x9BDC06A7u);
+		FAST_SHA_STEP_K0(b, c, d, e, f, g, h, a, 0xC19BF27Cu);
+
+		uint32_t w9, w10, w11, w12, w13, w14, w15;
+		w0  = w0 + fast_sha_s0(w1);                                FAST_SHA_STEP_K(a, b, c, d, e, f, g, h, 0xE49B69C1u, w0);
+		w1  = w1 + fast_sha_s0(w2) + 0x00A50000u;                  FAST_SHA_STEP_K(h, a, b, c, d, e, f, g, 0xEFBE4786u, w1);
+		w2  = w2 + fast_sha_s0(w3) + fast_sha_s1(w0);              FAST_SHA_STEP_K(g, h, a, b, c, d, e, f, 0x0FC19DC6u, w2);
+		w3  = w3 + fast_sha_s0(w4) + fast_sha_s1(w1);              FAST_SHA_STEP_K(f, g, h, a, b, c, d, e, 0x240CA1CCu, w3);
+		w4  = w4 + fast_sha_s0(w5) + fast_sha_s1(w2);              FAST_SHA_STEP_K(e, f, g, h, a, b, c, d, 0x2DE92C6Fu, w4);
+		w5  = w5 + fast_sha_s0(w6) + fast_sha_s1(w3);              FAST_SHA_STEP_K(d, e, f, g, h, a, b, c, 0x4A7484AAu, w5);
+		w6  = w6 + fast_sha_s0(w7) + fast_sha_s1(w4) + 0x00000108u;FAST_SHA_STEP_K(c, d, e, f, g, h, a, b, 0x5CB0A9DCu, w6);
+		w7  = w7 + fast_sha_s0(w8) + w0 + fast_sha_s1(w5);         FAST_SHA_STEP_K(b, c, d, e, f, g, h, a, 0x76F988DAu, w7);
+		w8  = w8 + w1 + fast_sha_s1(w6);                           FAST_SHA_STEP_K(a, b, c, d, e, f, g, h, 0x983E5152u, w8);
+		w9  = w2 + fast_sha_s1(w7);                                FAST_SHA_STEP_K(h, a, b, c, d, e, f, g, 0xA831C66Du, w9);
+		w10 = w3 + fast_sha_s1(w8);                                FAST_SHA_STEP_K(g, h, a, b, c, d, e, f, 0xB00327C8u, w10);
+		w11 = w4 + fast_sha_s1(w9);                                FAST_SHA_STEP_K(f, g, h, a, b, c, d, e, 0xBF597FC7u, w11);
+		w12 = w5 + fast_sha_s1(w10);                               FAST_SHA_STEP_K(e, f, g, h, a, b, c, d, 0xC6E00BF3u, w12);
+		w13 = w6 + fast_sha_s1(w11);                               FAST_SHA_STEP_K(d, e, f, g, h, a, b, c, 0xD5A79147u, w13);
+		w14 = w7 + fast_sha_s1(w12) + 0x10420023u;                 FAST_SHA_STEP_K(c, d, e, f, g, h, a, b, 0x06CA6351u, w14);
+		w15 = fast_sha_s0(w0) + w8 + fast_sha_s1(w13) + 0x00000108u; FAST_SHA_STEP_K(b, c, d, e, f, g, h, a, 0x14292967u, w15);
+
+#pragma unroll 1
+		for (int blk = 32; blk <= 48; blk += 16) {
+			w0  += fast_sha_s1(w14) + w9  + fast_sha_s0(w1);  FAST_SHA_STEP_K(a, b, c, d, e, f, g, h, c_FastSHA_K[blk +  0], w0);
+			w1  += fast_sha_s1(w15) + w10 + fast_sha_s0(w2);  FAST_SHA_STEP_K(h, a, b, c, d, e, f, g, c_FastSHA_K[blk +  1], w1);
+			w2  += fast_sha_s1(w0)  + w11 + fast_sha_s0(w3);  FAST_SHA_STEP_K(g, h, a, b, c, d, e, f, c_FastSHA_K[blk +  2], w2);
+			w3  += fast_sha_s1(w1)  + w12 + fast_sha_s0(w4);  FAST_SHA_STEP_K(f, g, h, a, b, c, d, e, c_FastSHA_K[blk +  3], w3);
+			w4  += fast_sha_s1(w2)  + w13 + fast_sha_s0(w5);  FAST_SHA_STEP_K(e, f, g, h, a, b, c, d, c_FastSHA_K[blk +  4], w4);
+			w5  += fast_sha_s1(w3)  + w14 + fast_sha_s0(w6);  FAST_SHA_STEP_K(d, e, f, g, h, a, b, c, c_FastSHA_K[blk +  5], w5);
+			w6  += fast_sha_s1(w4)  + w15 + fast_sha_s0(w7);  FAST_SHA_STEP_K(c, d, e, f, g, h, a, b, c_FastSHA_K[blk +  6], w6);
+			w7  += fast_sha_s1(w5)  + w0  + fast_sha_s0(w8);  FAST_SHA_STEP_K(b, c, d, e, f, g, h, a, c_FastSHA_K[blk +  7], w7);
+			w8  += fast_sha_s1(w6)  + w1  + fast_sha_s0(w9);  FAST_SHA_STEP_K(a, b, c, d, e, f, g, h, c_FastSHA_K[blk +  8], w8);
+			w9  += fast_sha_s1(w7)  + w2  + fast_sha_s0(w10); FAST_SHA_STEP_K(h, a, b, c, d, e, f, g, c_FastSHA_K[blk +  9], w9);
+			w10 += fast_sha_s1(w8)  + w3  + fast_sha_s0(w11); FAST_SHA_STEP_K(g, h, a, b, c, d, e, f, c_FastSHA_K[blk + 10], w10);
+			w11 += fast_sha_s1(w9)  + w4  + fast_sha_s0(w12); FAST_SHA_STEP_K(f, g, h, a, b, c, d, e, c_FastSHA_K[blk + 11], w11);
+			w12 += fast_sha_s1(w10) + w5  + fast_sha_s0(w13); FAST_SHA_STEP_K(e, f, g, h, a, b, c, d, c_FastSHA_K[blk + 12], w12);
+			w13 += fast_sha_s1(w11) + w6  + fast_sha_s0(w14); FAST_SHA_STEP_K(d, e, f, g, h, a, b, c, c_FastSHA_K[blk + 13], w13);
+			w14 += fast_sha_s1(w12) + w7  + fast_sha_s0(w15); FAST_SHA_STEP_K(c, d, e, f, g, h, a, b, c_FastSHA_K[blk + 14], w14);
+			w15 += fast_sha_s1(w13) + w8  + fast_sha_s0(w0);  FAST_SHA_STEP_K(b, c, d, e, f, g, h, a, c_FastSHA_K[blk + 15], w15);
+		}
+
+		x0 = __byte_perm(0x6a09e667u + a, 0, 0x0123);
+		x1 = __byte_perm(0xbb67ae85u + b, 0, 0x0123);
+		x2 = __byte_perm(0x3c6ef372u + c, 0, 0x0123);
+		x3 = __byte_perm(0xa54ff53au + d, 0, 0x0123);
+		x4 = __byte_perm(0x510e527fu + e, 0, 0x0123);
+		x5 = __byte_perm(0x9b05688cu + f, 0, 0x0123);
+		x6 = __byte_perm(0x1f83d9abu + g, 0, 0x0123);
+		x7 = __byte_perm(0x5be0cd19u + h, 0, 0x0123);
+	}
+
+	uint32_t a1 = 0x67452301u, b1 = 0xEFCDAB89u, c1 = 0x98BADCFEu, d1 = 0x10325476u, e1 = 0xC3D2E1F0u;
+	uint32_t a2 = 0x67452301u, b2 = 0xEFCDAB89u, c2 = 0x98BADCFEu, d2 = 0x10325476u, e2 = 0xC3D2E1F0u;
+
+	FAST_RMD_STEP_XONLY(a1,b1,c1,d1,e1, fast_rmd_f1(b1,c1,d1), x0, 11);   FAST_RMD_STEP_XK   (a2,b2,c2,d2,e2, fast_rmd_f5(b2,c2,d2), x5, 0x50A28BE6u, 8);
+	FAST_RMD_STEP_XONLY(e1,a1,b1,c1,d1, fast_rmd_f1(a1,b1,c1), x1, 14);   FAST_RMD_STEP_KONLY(e2,a2,b2,c2,d2, fast_rmd_f5(a2,b2,c2), 0x50A28CE6u, 9);
+	FAST_RMD_STEP_XONLY(d1,e1,a1,b1,c1, fast_rmd_f1(e1,a1,b1), x2, 15);   FAST_RMD_STEP_XK   (d2,e2,a2,b2,c2, fast_rmd_f5(e2,a2,b2), x7, 0x50A28BE6u, 9);
+	FAST_RMD_STEP_XONLY(c1,d1,e1,a1,b1, fast_rmd_f1(d1,e1,a1), x3, 12);   FAST_RMD_STEP_XK   (c2,d2,e2,a2,b2, fast_rmd_f5(d2,e2,a2), x0, 0x50A28BE6u, 11);
+	FAST_RMD_STEP_XONLY(b1,c1,d1,e1,a1, fast_rmd_f1(c1,d1,e1), x4, 5);    FAST_RMD_STEP_KONLY(b2,c2,d2,e2,a2, fast_rmd_f5(c2,d2,e2), 0x50A28BE6u, 13);
+	FAST_RMD_STEP_XONLY(a1,b1,c1,d1,e1, fast_rmd_f1(b1,c1,d1), x5, 8);    FAST_RMD_STEP_XK   (a2,b2,c2,d2,e2, fast_rmd_f5(b2,c2,d2), x2, 0x50A28BE6u, 15);
+	FAST_RMD_STEP_XONLY(e1,a1,b1,c1,d1, fast_rmd_f1(a1,b1,c1), x6, 7);    FAST_RMD_STEP_KONLY(e2,a2,b2,c2,d2, fast_rmd_f5(a2,b2,c2), 0x50A28BE6u, 15);
+	FAST_RMD_STEP_XONLY(d1,e1,a1,b1,c1, fast_rmd_f1(e1,a1,b1), x7, 9);    FAST_RMD_STEP_XK   (d2,e2,a2,b2,c2, fast_rmd_f5(e2,a2,b2), x4, 0x50A28BE6u, 5);
+	FAST_RMD_STEP_KONLY(c1,d1,e1,a1,b1, fast_rmd_f1(d1,e1,a1), 0x80u, 11);FAST_RMD_STEP_KONLY(c2,d2,e2,a2,b2, fast_rmd_f5(d2,e2,a2), 0x50A28BE6u, 7);
+	FAST_RMD_STEP_ZERO (b1,c1,d1,e1,a1, fast_rmd_f1(c1,d1,e1), 13);       FAST_RMD_STEP_XK   (b2,c2,d2,e2,a2, fast_rmd_f5(c2,d2,e2), x6, 0x50A28BE6u, 7);
+	FAST_RMD_STEP_ZERO (a1,b1,c1,d1,e1, fast_rmd_f1(b1,c1,d1), 14);       FAST_RMD_STEP_KONLY(a2,b2,c2,d2,e2, fast_rmd_f5(b2,c2,d2), 0x50A28BE6u, 8);
+	FAST_RMD_STEP_ZERO (e1,a1,b1,c1,d1, fast_rmd_f1(a1,b1,c1), 15);       FAST_RMD_STEP_KONLY(e2,a2,b2,c2,d2, fast_rmd_f5(a2,b2,c2), 0x50A28C66u, 11);
+	FAST_RMD_STEP_ZERO (d1,e1,a1,b1,c1, fast_rmd_f1(e1,a1,b1), 6);        FAST_RMD_STEP_XK   (d2,e2,a2,b2,c2, fast_rmd_f5(e2,a2,b2), x1, 0x50A28BE6u, 14);
+	FAST_RMD_STEP_ZERO (c1,d1,e1,a1,b1, fast_rmd_f1(d1,e1,a1), 7);        FAST_RMD_STEP_KONLY(c2,d2,e2,a2,b2, fast_rmd_f5(d2,e2,a2), 0x50A28BE6u, 14);
+	FAST_RMD_STEP_KONLY(b1,c1,d1,e1,a1, fast_rmd_f1(c1,d1,e1), 0x100u, 9);FAST_RMD_STEP_XK   (b2,c2,d2,e2,a2, fast_rmd_f5(c2,d2,e2), x3, 0x50A28BE6u, 12);
+	FAST_RMD_STEP_ZERO (a1,b1,c1,d1,e1, fast_rmd_f1(b1,c1,d1), 8);        FAST_RMD_STEP_KONLY(a2,b2,c2,d2,e2, fast_rmd_f5(b2,c2,d2), 0x50A28BE6u, 6);
+
+	FAST_RMD_STEP_XK   (e1,a1,b1,c1,d1, fast_rmd_f2(a1,b1,c1), x7, 0x5A827999u, 7); FAST_RMD_STEP_XK   (e2,a2,b2,c2,d2, fast_rmd_f4(a2,b2,c2), x6, 0x5C4DD124u, 9);
+	FAST_RMD_STEP_XK   (d1,e1,a1,b1,c1, fast_rmd_f2(e1,a1,b1), x4, 0x5A827999u, 6); FAST_RMD_STEP_KONLY(d2,e2,a2,b2,c2, fast_rmd_f4(e2,a2,b2), 0x5C4DD124u, 13);
+	FAST_RMD_STEP_KONLY(c1,d1,e1,a1,b1, fast_rmd_f2(d1,e1,a1), 0x5A827999u, 8);     FAST_RMD_STEP_XK   (c2,d2,e2,a2,b2, fast_rmd_f4(d2,e2,a2), x3, 0x5C4DD124u, 15);
+	FAST_RMD_STEP_XK   (b1,c1,d1,e1,a1, fast_rmd_f2(c1,d1,e1), x1, 0x5A827999u, 13);FAST_RMD_STEP_XK   (b2,c2,d2,e2,a2, fast_rmd_f4(c2,d2,e2), x7, 0x5C4DD124u, 7);
+	FAST_RMD_STEP_KONLY(a1,b1,c1,d1,e1, fast_rmd_f2(b1,c1,d1), 0x5A827999u, 11);    FAST_RMD_STEP_XK   (a2,b2,c2,d2,e2, fast_rmd_f4(b2,c2,d2), x0, 0x5C4DD124u, 12);
+	FAST_RMD_STEP_XK   (e1,a1,b1,c1,d1, fast_rmd_f2(a1,b1,c1), x6, 0x5A827999u, 9); FAST_RMD_STEP_KONLY(e2,a2,b2,c2,d2, fast_rmd_f4(a2,b2,c2), 0x5C4DD124u, 8);
+	FAST_RMD_STEP_KONLY(d1,e1,a1,b1,c1, fast_rmd_f2(e1,a1,b1), 0x5A827999u, 7);     FAST_RMD_STEP_XK   (d2,e2,a2,b2,c2, fast_rmd_f4(e2,a2,b2), x5, 0x5C4DD124u, 9);
+	FAST_RMD_STEP_XK   (c1,d1,e1,a1,b1, fast_rmd_f2(d1,e1,a1), x3, 0x5A827999u, 15);FAST_RMD_STEP_KONLY(c2,d2,e2,a2,b2, fast_rmd_f4(d2,e2,a2), 0x5C4DD124u, 11);
+	FAST_RMD_STEP_KONLY(b1,c1,d1,e1,a1, fast_rmd_f2(c1,d1,e1), 0x5A827999u, 7);     FAST_RMD_STEP_KONLY(b2,c2,d2,e2,a2, fast_rmd_f4(c2,d2,e2), 0x5C4DD224u, 7);
+	FAST_RMD_STEP_XK   (a1,b1,c1,d1,e1, fast_rmd_f2(b1,c1,d1), x0, 0x5A827999u, 12);FAST_RMD_STEP_KONLY(a2,b2,c2,d2,e2, fast_rmd_f4(b2,c2,d2), 0x5C4DD124u, 7);
+	FAST_RMD_STEP_KONLY(e1,a1,b1,c1,d1, fast_rmd_f2(a1,b1,c1), 0x5A827999u, 15);    FAST_RMD_STEP_KONLY(e2,a2,b2,c2,d2, fast_rmd_f4(a2,b2,c2), 0x5C4DD1A4u, 12);
+	FAST_RMD_STEP_XK   (d1,e1,a1,b1,c1, fast_rmd_f2(e1,a1,b1), x5, 0x5A827999u, 9); FAST_RMD_STEP_KONLY(d2,e2,a2,b2,c2, fast_rmd_f4(e2,a2,b2), 0x5C4DD124u, 7);
+	FAST_RMD_STEP_XK   (c1,d1,e1,a1,b1, fast_rmd_f2(d1,e1,a1), x2, 0x5A827999u, 11);FAST_RMD_STEP_XK   (c2,d2,e2,a2,b2, fast_rmd_f4(d2,e2,a2), x4, 0x5C4DD124u, 6);
+	FAST_RMD_STEP_KONLY(b1,c1,d1,e1,a1, fast_rmd_f2(c1,d1,e1), 0x5A827A99u, 7);     FAST_RMD_STEP_KONLY(b2,c2,d2,e2,a2, fast_rmd_f4(c2,d2,e2), 0x5C4DD124u, 15);
+	FAST_RMD_STEP_KONLY(a1,b1,c1,d1,e1, fast_rmd_f2(b1,c1,d1), 0x5A827999u, 13);    FAST_RMD_STEP_XK   (a2,b2,c2,d2,e2, fast_rmd_f4(b2,c2,d2), x1, 0x5C4DD124u, 13);
+	FAST_RMD_STEP_KONLY(e1,a1,b1,c1,d1, fast_rmd_f2(a1,b1,c1), 0x5A827A19u, 12);    FAST_RMD_STEP_XK   (e2,a2,b2,c2,d2, fast_rmd_f4(a2,b2,c2), x2, 0x5C4DD124u, 11);
+
+	FAST_RMD_STEP_XK   (d1,e1,a1,b1,c1, fast_rmd_f3(e1,a1,b1), x3, 0x6ED9EBA1u, 11);FAST_RMD_STEP_KONLY(d2,e2,a2,b2,c2, fast_rmd_f3(e2,a2,b2), 0x6D703EF3u, 9);
+	FAST_RMD_STEP_KONLY(c1,d1,e1,a1,b1, fast_rmd_f3(d1,e1,a1), 0x6ED9EBA1u, 13);    FAST_RMD_STEP_XK   (c2,d2,e2,a2,b2, fast_rmd_f3(d2,e2,a2), x5, 0x6D703EF3u, 7);
+	FAST_RMD_STEP_KONLY(b1,c1,d1,e1,a1, fast_rmd_f3(c1,d1,e1), 0x6ED9ECA1u, 6);     FAST_RMD_STEP_XK   (b2,c2,d2,e2,a2, fast_rmd_f3(c2,d2,e2), x1, 0x6D703EF3u, 15);
+	FAST_RMD_STEP_XK   (a1,b1,c1,d1,e1, fast_rmd_f3(b1,c1,d1), x4, 0x6ED9EBA1u, 7); FAST_RMD_STEP_XK   (a2,b2,c2,d2,e2, fast_rmd_f3(b2,c2,d2), x3, 0x6D703EF3u, 11);
+	FAST_RMD_STEP_KONLY(e1,a1,b1,c1,d1, fast_rmd_f3(a1,b1,c1), 0x6ED9EBA1u, 14);    FAST_RMD_STEP_XK   (e2,a2,b2,c2,d2, fast_rmd_f3(a2,b2,c2), x7, 0x6D703EF3u, 8);
+	FAST_RMD_STEP_KONLY(d1,e1,a1,b1,c1, fast_rmd_f3(e1,a1,b1), 0x6ED9EBA1u, 9);     FAST_RMD_STEP_KONLY(d2,e2,a2,b2,c2, fast_rmd_f3(e2,a2,b2), 0x6D703FF3u, 6);
+	FAST_RMD_STEP_KONLY(c1,d1,e1,a1,b1, fast_rmd_f3(d1,e1,a1), 0x6ED9EC21u, 13);    FAST_RMD_STEP_XK   (c2,d2,e2,a2,b2, fast_rmd_f3(d2,e2,a2), x6, 0x6D703EF3u, 6);
+	FAST_RMD_STEP_XK   (b1,c1,d1,e1,a1, fast_rmd_f3(c1,d1,e1), x1, 0x6ED9EBA1u, 15);FAST_RMD_STEP_KONLY(b2,c2,d2,e2,a2, fast_rmd_f3(c2,d2,e2), 0x6D703EF3u, 14);
+	FAST_RMD_STEP_XK   (a1,b1,c1,d1,e1, fast_rmd_f3(b1,c1,d1), x2, 0x6ED9EBA1u, 14);FAST_RMD_STEP_KONLY(a2,b2,c2,d2,e2, fast_rmd_f3(b2,c2,d2), 0x6D703EF3u, 12);
+	FAST_RMD_STEP_XK   (e1,a1,b1,c1,d1, fast_rmd_f3(a1,b1,c1), x7, 0x6ED9EBA1u, 8); FAST_RMD_STEP_KONLY(e2,a2,b2,c2,d2, fast_rmd_f3(a2,b2,c2), 0x6D703F73u, 13);
+	FAST_RMD_STEP_XK   (d1,e1,a1,b1,c1, fast_rmd_f3(e1,a1,b1), x0, 0x6ED9EBA1u, 13);FAST_RMD_STEP_KONLY(d2,e2,a2,b2,c2, fast_rmd_f3(e2,a2,b2), 0x6D703EF3u, 5);
+	FAST_RMD_STEP_XK   (c1,d1,e1,a1,b1, fast_rmd_f3(d1,e1,a1), x6, 0x6ED9EBA1u, 6); FAST_RMD_STEP_XK   (c2,d2,e2,a2,b2, fast_rmd_f3(d2,e2,a2), x2, 0x6D703EF3u, 14);
+	FAST_RMD_STEP_KONLY(b1,c1,d1,e1,a1, fast_rmd_f3(c1,d1,e1), 0x6ED9EBA1u, 5);     FAST_RMD_STEP_KONLY(b2,c2,d2,e2,a2, fast_rmd_f3(c2,d2,e2), 0x6D703EF3u, 13);
+	FAST_RMD_STEP_KONLY(a1,b1,c1,d1,e1, fast_rmd_f3(b1,c1,d1), 0x6ED9EBA1u, 12);    FAST_RMD_STEP_XK   (a2,b2,c2,d2,e2, fast_rmd_f3(b2,c2,d2), x0, 0x6D703EF3u, 13);
+	FAST_RMD_STEP_XK   (e1,a1,b1,c1,d1, fast_rmd_f3(a1,b1,c1), x5, 0x6ED9EBA1u, 7); FAST_RMD_STEP_XK   (e2,a2,b2,c2,d2, fast_rmd_f3(a2,b2,c2), x4, 0x6D703EF3u, 7);
+	FAST_RMD_STEP_KONLY(d1,e1,a1,b1,c1, fast_rmd_f3(e1,a1,b1), 0x6ED9EBA1u, 5);     FAST_RMD_STEP_KONLY(d2,e2,a2,b2,c2, fast_rmd_f3(e2,a2,b2), 0x6D703EF3u, 5);
+
+	FAST_RMD_STEP_XK   (c1,d1,e1,a1,b1, fast_rmd_f4(d1,e1,a1), x1, 0x8F1BBCDCu, 11);FAST_RMD_STEP_KONLY(c2,d2,e2,a2,b2, fast_rmd_f2(d2,e2,a2), 0x7A6D7769u, 15);
+	FAST_RMD_STEP_KONLY(b1,c1,d1,e1,a1, fast_rmd_f4(c1,d1,e1), 0x8F1BBCDCu, 12);    FAST_RMD_STEP_XK   (b2,c2,d2,e2,a2, fast_rmd_f2(c2,d2,e2), x6, 0x7A6D76E9u, 5);
+	FAST_RMD_STEP_KONLY(a1,b1,c1,d1,e1, fast_rmd_f4(b1,c1,d1), 0x8F1BBCDCu, 14);    FAST_RMD_STEP_XK   (a2,b2,c2,d2,e2, fast_rmd_f2(b2,c2,d2), x4, 0x7A6D76E9u, 8);
+	FAST_RMD_STEP_KONLY(e1,a1,b1,c1,d1, fast_rmd_f4(a1,b1,c1), 0x8F1BBCDCu, 15);    FAST_RMD_STEP_XK   (e2,a2,b2,c2,d2, fast_rmd_f2(a2,b2,c2), x1, 0x7A6D76E9u, 11);
+	FAST_RMD_STEP_XK   (d1,e1,a1,b1,c1, fast_rmd_f4(e1,a1,b1), x0, 0x8F1BBCDCu, 14);FAST_RMD_STEP_XK   (d2,e2,a2,b2,c2, fast_rmd_f2(e2,a2,b2), x3, 0x7A6D76E9u, 14);
+	FAST_RMD_STEP_KONLY(c1,d1,e1,a1,b1, fast_rmd_f4(d1,e1,a1), 0x8F1BBD5Cu, 15);    FAST_RMD_STEP_KONLY(c2,d2,e2,a2,b2, fast_rmd_f2(d2,e2,a2), 0x7A6D76E9u, 14);
+	FAST_RMD_STEP_KONLY(b1,c1,d1,e1,a1, fast_rmd_f4(c1,d1,e1), 0x8F1BBCDCu, 9);     FAST_RMD_STEP_KONLY(b2,c2,d2,e2,a2, fast_rmd_f2(c2,d2,e2), 0x7A6D76E9u, 6);
+	FAST_RMD_STEP_XK   (a1,b1,c1,d1,e1, fast_rmd_f4(b1,c1,d1), x4, 0x8F1BBCDCu, 8); FAST_RMD_STEP_XK   (a2,b2,c2,d2,e2, fast_rmd_f2(b2,c2,d2), x0, 0x7A6D76E9u, 14);
+	FAST_RMD_STEP_KONLY(e1,a1,b1,c1,d1, fast_rmd_f4(a1,b1,c1), 0x8F1BBCDCu, 9);     FAST_RMD_STEP_XK   (e2,a2,b2,c2,d2, fast_rmd_f2(a2,b2,c2), x5, 0x7A6D76E9u, 6);
+	FAST_RMD_STEP_XK   (d1,e1,a1,b1,c1, fast_rmd_f4(e1,a1,b1), x3, 0x8F1BBCDCu, 14);FAST_RMD_STEP_KONLY(d2,e2,a2,b2,c2, fast_rmd_f2(e2,a2,b2), 0x7A6D76E9u, 9);
+	FAST_RMD_STEP_XK   (c1,d1,e1,a1,b1, fast_rmd_f4(d1,e1,a1), x7, 0x8F1BBCDCu, 5); FAST_RMD_STEP_XK   (c2,d2,e2,a2,b2, fast_rmd_f2(d2,e2,a2), x2, 0x7A6D76E9u, 12);
+	FAST_RMD_STEP_KONLY(b1,c1,d1,e1,a1, fast_rmd_f4(c1,d1,e1), 0x8F1BBCDCu, 6);     FAST_RMD_STEP_KONLY(b2,c2,d2,e2,a2, fast_rmd_f2(c2,d2,e2), 0x7A6D76E9u, 9);
+	FAST_RMD_STEP_KONLY(a1,b1,c1,d1,e1, fast_rmd_f4(b1,c1,d1), 0x8F1BBDDCu, 8);     FAST_RMD_STEP_KONLY(a2,b2,c2,d2,e2, fast_rmd_f2(b2,c2,d2), 0x7A6D76E9u, 12);
+	FAST_RMD_STEP_XK   (e1,a1,b1,c1,d1, fast_rmd_f4(a1,b1,c1), x5, 0x8F1BBCDCu, 6); FAST_RMD_STEP_XK   (e2,a2,b2,c2,d2, fast_rmd_f2(a2,b2,c2), x7, 0x7A6D76E9u, 5);
+	FAST_RMD_STEP_XK   (d1,e1,a1,b1,c1, fast_rmd_f4(e1,a1,b1), x6, 0x8F1BBCDCu, 5); FAST_RMD_STEP_KONLY(d2,e2,a2,b2,c2, fast_rmd_f2(e2,a2,b2), 0x7A6D76E9u, 15);
+	FAST_RMD_STEP_XK   (c1,d1,e1,a1,b1, fast_rmd_f4(d1,e1,a1), x2, 0x8F1BBCDCu, 12);FAST_RMD_STEP_KONLY(c2,d2,e2,a2,b2, fast_rmd_f2(d2,e2,a2), 0x7A6D77E9u, 8);
+
+	FAST_RMD_STEP_XK   (b1,c1,d1,e1,a1, fast_rmd_f5(c1,d1,e1), x4, 0xA953FD4Eu, 9); FAST_RMD_STEP_ZERO (b2,c2,d2,e2,a2, fast_rmd_f1(c2,d2,e2), 8);
+	FAST_RMD_STEP_XK   (a1,b1,c1,d1,e1, fast_rmd_f5(b1,c1,d1), x0, 0xA953FD4Eu, 15);FAST_RMD_STEP_ZERO (a2,b2,c2,d2,e2, fast_rmd_f1(b2,c2,d2), 5);
+	FAST_RMD_STEP_XK   (e1,a1,b1,c1,d1, fast_rmd_f5(a1,b1,c1), x5, 0xA953FD4Eu, 5); FAST_RMD_STEP_ZERO (e2,a2,b2,c2,d2, fast_rmd_f1(a2,b2,c2), 12);
+	FAST_RMD_STEP_KONLY(d1,e1,a1,b1,c1, fast_rmd_f5(e1,a1,b1), 0xA953FD4Eu, 11);    FAST_RMD_STEP_XONLY(d2,e2,a2,b2,c2, fast_rmd_f1(e2,a2,b2), x4, 9);
+	FAST_RMD_STEP_XK   (c1,d1,e1,a1,b1, fast_rmd_f5(d1,e1,a1), x7, 0xA953FD4Eu, 6); FAST_RMD_STEP_XONLY(c2,d2,e2,a2,b2, fast_rmd_f1(d2,e2,a2), x1, 12);
+	FAST_RMD_STEP_KONLY(b1,c1,d1,e1,a1, fast_rmd_f5(c1,d1,e1), 0xA953FD4Eu, 8);     FAST_RMD_STEP_XONLY(b2,c2,d2,e2,a2, fast_rmd_f1(c2,d2,e2), x5, 5);
+	FAST_RMD_STEP_XK   (a1,b1,c1,d1,e1, fast_rmd_f5(b1,c1,d1), x2, 0xA953FD4Eu, 13);FAST_RMD_STEP_KONLY(a2,b2,c2,d2,e2, fast_rmd_f1(b2,c2,d2), 0x80u, 14);
+	FAST_RMD_STEP_KONLY(e1,a1,b1,c1,d1, fast_rmd_f5(a1,b1,c1), 0xA953FD4Eu, 12);    FAST_RMD_STEP_XONLY(e2,a2,b2,c2,d2, fast_rmd_f1(a2,b2,c2), x7, 6);
+	FAST_RMD_STEP_KONLY(d1,e1,a1,b1,c1, fast_rmd_f5(e1,a1,b1), 0xA953FE4Eu, 5);     FAST_RMD_STEP_XONLY(d2,e2,a2,b2,c2, fast_rmd_f1(e2,a2,b2), x6, 8);
+	FAST_RMD_STEP_XK   (c1,d1,e1,a1,b1, fast_rmd_f5(d1,e1,a1), x1, 0xA953FD4Eu, 12);FAST_RMD_STEP_XONLY(c2,d2,e2,a2,b2, fast_rmd_f1(d2,e2,a2), x2, 13);
+	FAST_RMD_STEP_XK   (b1,c1,d1,e1,a1, fast_rmd_f5(c1,d1,e1), x3, 0xA953FD4Eu, 13);FAST_RMD_STEP_ZERO (b2,c2,d2,e2,a2, fast_rmd_f1(c2,d2,e2), 6);
+	FAST_RMD_STEP_KONLY(a1,b1,c1,d1,e1, fast_rmd_f5(b1,c1,d1), 0xA953FDCEu, 14);    FAST_RMD_STEP_KONLY(a2,b2,c2,d2,e2, fast_rmd_f1(b2,c2,d2), 0x100u, 5);
+	FAST_RMD_STEP_KONLY(e1,a1,b1,c1,d1, fast_rmd_f5(a1,b1,c1), 0xA953FD4Eu, 11);
+
+	// Exact 7-round early-exit: Left stops after step 76, Right stops after step 75
+	if ((fast_rotl32(e1, 10) + fast_rotl32(a2, 10)) != c_FastTargetH2Adj) {
+		return false;
+	}
+
+	FAST_RMD_STEP_XONLY(e2,a2,b2,c2,d2, fast_rmd_f1(a2,b2,c2), x0, 15);
+	FAST_RMD_STEP_XK   (d1,e1,a1,b1,c1, fast_rmd_f5(e1,a1,b1), x6, 0xA953FD4Eu, 8);
+	FAST_RMD_STEP_XONLY(d2,e2,a2,b2,c2, fast_rmd_f1(e2,a2,b2), x3, 13);
+	FAST_RMD_STEP_KONLY(c1,d1,e1,a1,b1, fast_rmd_f5(d1,e1,a1), 0xA953FD4Eu, 5);
+	FAST_RMD_STEP_ZERO (c2,d2,e2,a2,b2, fast_rmd_f1(d2,e2,a2), 11);
+	FAST_RMD_STEP_KONLY(b1,c1,d1,e1,a1, fast_rmd_f5(c1,d1,e1), 0xA953FD4Eu, 6);
+	FAST_RMD_STEP_ZERO (b2,c2,d2,e2,a2, fast_rmd_f1(c2,d2,e2), 11);
+
+	uint32_t h0 = 0xEFCDAB89u + c1 + d2;
+	uint32_t h1 = 0x98BADCFEu + d1 + e2;
+	uint32_t h3 = 0xC3D2E1F0u + a1 + b2;
+	uint32_t h4 = 0x67452301u + b1 + c2;
+	return (h0 == c_FastTargetH160[0]) && (h1 == c_FastTargetH160[1]) &&
+	       (h3 == c_FastTargetH160[3]) && (h4 == c_FastTargetH160[4]);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Match Recording & Warp-Cooperative Batch Inversion
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ void record_fast_match(
+	FastMatchBuffer* __restrict__ d_MatchBuf,
+	uint32_t tid,
+	uint32_t waveOffset,
+	uint32_t localIdx)
+{
+	uint32_t slot = atomicAdd((uint32_t*)&d_MatchBuf->count, 1u);
+	if (slot < FAST_MAX_MATCHES) {
+		d_MatchBuf->items[slot].tid = tid;
+		d_MatchBuf->items[slot].waveOffset = waveOffset;
+		d_MatchBuf->items[slot].localIdx = localIdx;
+		d_MatchBuf->items[slot].pad = 0u;
+	}
+	__threadfence_system();
+}
+
+__device__ __forceinline__ void shfl_up_256_u32(uint32_t dst[8], const uint32_t src[8], int delta) {
+#pragma unroll
+	for (int i = 0; i < 8; i++) dst[i] = __shfl_up_sync(0xFFFFFFFFu, src[i], delta);
+}
+
+__device__ __forceinline__ void shfl_down_256_u32(uint32_t dst[8], const uint32_t src[8], int delta) {
+#pragma unroll
+	for (int i = 0; i < 8; i++) dst[i] = __shfl_down_sync(0xFFFFFFFFu, src[i], delta);
+}
+
+__device__ __forceinline__ void shfl_idx_256_u32(uint32_t dst[8], const uint32_t src[8], int srcLane) {
+#pragma unroll
+	for (int i = 0; i < 8; i++) dst[i] = __shfl_sync(0xFFFFFFFFu, src[i], srcLane);
+}
+
+__device__ __forceinline__ void warp_batch_invert_u32(uint32_t inv_out[8], const uint32_t val[8], int64_t* warp_smem) {
+	const int lane = threadIdx.x & 31;
+	uint32_t wprod[8], tmp[8];
+	copy256_u32(wprod, val);
+
+#pragma unroll
+	for (int d = 16; d >= 1; d >>= 1) {
+#pragma unroll
+		for (int i = 0; i < 8; i++) tmp[i] = __shfl_xor_sync(0xFFFFFFFFu, wprod[i], d);
+		field_mul_u32(wprod, wprod, tmp);
+	}
+
+	uint32_t winv[8];
+	if (lane == 0) {
+		modinv_safegcd_smem_u32(winv, wprod, warp_smem);
+	}
+	shfl_idx_256_u32(winv, winv, 0);
+
+	uint32_t L[8], R[8];
+	copy256_u32(L, val);
+	copy256_u32(R, val);
+
+#pragma unroll
+	for (int d = 1; d < 32; d <<= 1) {
+		shfl_up_256_u32(tmp, L, d);
+		if (lane >= d) field_mul_u32(L, L, tmp);
+		shfl_down_256_u32(tmp, R, d);
+		if (lane + d < 32) field_mul_u32(R, R, tmp);
+	}
+
+	uint32_t L_prev[8], R_next[8];
+	shfl_up_256_u32(L_prev, L, 1);
+	shfl_down_256_u32(R_next, R, 1);
+
+	if (lane == 0)       field_mul_u32(inv_out, winv, R_next);
+	else if (lane == 31) field_mul_u32(inv_out, winv, L_prev);
+	else { field_mul_u32(tmp, L_prev, R_next); field_mul_u32(inv_out, tmp, winv); }
+}
+
+// ---------------------------------------------------------------------------
+// 5. GPU-Side Starting-Point Initialization Kernel (Jacobian Double-and-Add)
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ void ec_jac_double_u32(
+	uint32_t rx[8], uint32_t ry[8], uint32_t rz[8],
+	const uint32_t x1[8], const uint32_t y1[8], const uint32_t z1[8])
+{
+	if (field_is_zero_u32(z1) || field_is_zero_u32(y1)) {
+#pragma unroll
+		for (int i = 0; i < 8; i++) { rx[i] = 0u; ry[i] = (i == 0) ? 1u : 0u; rz[i] = 0u; }
+		return;
+	}
+	uint32_t A[8], B[8], C[8], S[8], M[8], t[8], nx[8], ny[8], nz[8];
+	field_sqr_u32(A, x1);
+	field_sqr_u32(B, y1);
+	field_sqr_u32(C, B);
+
+	field_mul_u32(t, x1, B);
+	field_add_u32(S, t, t);
+	field_add_u32(S, S, S);       // S = 4 * X1 * Y1^2
+
+	field_add_u32(M, A, A);
+	field_add_u32(M, M, A);       // M = 3 * X1^2
+
+	field_sqr_u32(t, M);
+	field_sub_u32(nx, t, S);
+	field_sub_u32(nx, nx, S);     // X3 = M^2 - 2*S
+
+	field_add_u32(C, C, C);
+	field_add_u32(C, C, C);
+	field_add_u32(C, C, C);       // C8 = 8 * Y1^4
+
+	field_sub_u32(t, S, nx);
+	field_mul_u32(ny, M, t);
+	field_sub_u32(ny, ny, C);     // Y3 = M*(S - X3) - 8*C
+
+	field_mul_u32(nz, y1, z1);
+	field_add_u32(nz, nz, nz);    // Z3 = 2 * Y1 * Z1
+
+	copy256_u32(rx, nx);
+	copy256_u32(ry, ny);
+	copy256_u32(rz, nz);
+}
+
+__device__ __forceinline__ void ec_jac_add_affine_u32(
+	uint32_t rx[8], uint32_t ry[8], uint32_t rz[8],
+	const uint32_t x1[8], const uint32_t y1[8], const uint32_t z1[8],
+	const uint32_t x2[8], const uint32_t y2[8])
+{
+	if (field_is_zero_u32(z1)) {
+		copy256_u32(rx, x2);
+		copy256_u32(ry, y2);
+#pragma unroll
+		for (int i = 0; i < 8; i++) rz[i] = (i == 0) ? 1u : 0u;
+		return;
+	}
+	uint32_t z1z1[8], u2[8], s2[8], h[8], r[8], hh[8], hhh[8], v[8], t[8];
+	field_sqr_u32(z1z1, z1);
+	field_mul_u32(u2, x2, z1z1);
+	field_mul_u32(t, z1, z1z1);
+	field_mul_u32(s2, y2, t);
+	field_sub_u32(h, u2, x1);
+	field_sub_u32(r, s2, y1);
+
+	if (field_is_zero_u32(h)) {
+		if (field_is_zero_u32(r)) {
+			ec_jac_double_u32(rx, ry, rz, x1, y1, z1);
+		} else {
+#pragma unroll
+			for (int i = 0; i < 8; i++) { rx[i] = 0u; ry[i] = (i == 0) ? 1u : 0u; rz[i] = 0u; }
+		}
+		return;
+	}
+
+	field_sqr_u32(hh, h);
+	field_mul_u32(hhh, h, hh);
+	field_mul_u32(v, x1, hh);
+
+	uint32_t nx[8], ny[8], nz[8];
+	field_sqr_u32(t, r);
+	field_sub_u32(nx, t, hhh);
+	field_sub_u32(nx, nx, v);
+	field_sub_u32(nx, nx, v);     // X3 = R^2 - H^3 - 2*V
+
+	field_sub_u32(t, v, nx);
+	field_mul_u32(ny, r, t);
+	field_mul_u32(t, y1, hhh);
+	field_sub_u32(ny, ny, t);     // Y3 = R*(V - X3) - Y1*H^3
+
+	field_mul_u32(nz, z1, h);
+
+	copy256_u32(rx, nx);
+	copy256_u32(ry, ny);
+	copy256_u32(rz, nz);
+}
+
+__global__ void init_p2pkh_starting_points_kernel(
+	uint32_t* __restrict__ d_Px,
+	uint32_t* __restrict__ d_Py,
+	uint32_t nbThread,
+	uint32_t bx0, uint32_t bx1, uint32_t bx2, uint32_t bx3,
+	uint32_t bx4, uint32_t bx5, uint32_t bx6, uint32_t bx7,
+	uint32_t by0, uint32_t by1, uint32_t by2, uint32_t by3,
+	uint32_t by4, uint32_t by5, uint32_t by6, uint32_t by7,
+	uint32_t baseIsInf)
+{
+	const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+	if (tid >= nbThread) return;
+
+	uint32_t x[8], y[8], z[8];
+	if (baseIsInf) {
+#pragma unroll
+		for (int i = 0; i < 8; i++) { x[i] = 0u; y[i] = (i == 0) ? 1u : 0u; z[i] = 0u; }
+	} else {
+		x[0] = bx0; x[1] = bx1; x[2] = bx2; x[3] = bx3;
+		x[4] = bx4; x[5] = bx5; x[6] = bx6; x[7] = bx7;
+		y[0] = by0; y[1] = by1; y[2] = by2; y[3] = by3;
+		y[4] = by4; y[5] = by5; y[6] = by6; y[7] = by7;
+#pragma unroll
+		for (int i = 0; i < 8; i++) z[i] = (i == 0) ? 1u : 0u;
+	}
+
+	uint32_t k = tid;
+	for (int b = 0; b < FAST_POW2_BITS && k != 0u; b++, k >>= 1) {
+		if (k & 1u) {
+			uint32_t gx[8], gy[8];
+#pragma unroll
+			for (int i = 0; i < 8; i++) {
+				gx[i] = c_FastPow2Gx[b][i];
+				gy[i] = c_FastPow2Gy[b][i];
+			}
+			ec_jac_add_affine_u32(x, y, z, x, y, z, gx, gy);
+		}
+	}
+
+	uint32_t ax[8], ay[8];
+	if (field_is_zero_u32(z)) {
+#pragma unroll
+		for (int i = 0; i < 8; i++) { ax[i] = 0u; ay[i] = 0u; }
+	} else {
+		uint32_t invZ[8], invZ2[8], invZ3[8];
+		modinv_safegcd_local_u32(invZ, z);
+		field_sqr_u32(invZ2, invZ);
+		field_mul_u32(invZ3, invZ2, invZ);
+		field_mul_u32(ax, x, invZ2);
+		field_mul_u32(ay, y, invZ3);
+		field_normalize_u32(ax);
+		field_normalize_u32(ay);
+	}
+
+#pragma unroll
+	for (int i = 0; i < 8; i++) {
+		d_Px[i * nbThread + tid] = ax[i];
+		d_Py[i * nbThread + tid] = ay[i];
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 6. High-Throughput Zero-Branch Fast Kernel (Warp-Cooperative L2-SoA)
+// ---------------------------------------------------------------------------
+
+template<int MAX_THREADS, int MIN_BLOCKS>
+__global__ __launch_bounds__(MAX_THREADS, MIN_BLOCKS)
+void compute_p2pkh_single_fast_kernel(
+	uint32_t* __restrict__ d_Px,
+	uint32_t* __restrict__ d_Py,
+	uint4* __restrict__ d_Prefix,
+	uint32_t nbThread,
+	uint32_t waveOffsetBase,
+	uint32_t numWaves,
+	FastMatchBuffer* __restrict__ d_MatchBuf)
+{
+	extern __shared__ int64_t smem_gcd[];
+
+	const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+	const int warpId = (int)(threadIdx.x >> 5);
+	int64_t* warp_smem = &smem_gcd[warpId * 20];
+
+	uint32_t sx[8], sy[8];
+#pragma unroll
+	for (int i = 0; i < 8; i++) {
+		sx[i] = d_Px[i * nbThread + tid];
+		sy[i] = d_Py[i * nbThread + tid];
+	}
+
+	for (uint32_t w = 0; w < numWaves; w++) {
+		// Center point check (k_center = start + (w*nbThread + tid)*FAST_G + FAST_H)
+		{
+			uint32_t px_c[8];
+			copy256_u32(px_c, sx);
+			field_normalize_u32(px_c);
+			uint32_t odd_c = (sy[0] ^ field_ge_p_u32(sy)) & 1u;
+			if (check_comp_p2pkh_u32(px_c, odd_c)) {
+				record_fast_match(d_MatchBuf, tid, waveOffsetBase + w, (uint32_t)FAST_H);
+			}
+		}
+
+		// Forward prefix-product pass:
+		// index 0 carries d_0 = WaveGx - sx so final inv_acc is directly (WaveGx - sx)^(-1)
+		uint32_t acc[8], dx[8];
+		field_sub_u32(acc, c_FastWaveGx, sx);
+		d_Prefix[(0 * 2 + 0) * nbThread + tid] = make_uint4(acc[0], acc[1], acc[2], acc[3]);
+		d_Prefix[(0 * 2 + 1) * nbThread + tid] = make_uint4(acc[4], acc[5], acc[6], acc[7]);
+
+#pragma unroll 1
+		for (int j = 0; j < FAST_H - 1; j++) {
+			field_sub_u32(dx, c_FastGx[j], sx);
+			field_mul_u32(acc, acc, dx);
+			d_Prefix[((j + 1) * 2 + 0) * nbThread + tid] = make_uint4(acc[0], acc[1], acc[2], acc[3]);
+			d_Prefix[((j + 1) * 2 + 1) * nbThread + tid] = make_uint4(acc[4], acc[5], acc[6], acc[7]);
+		}
+		field_sub_u32(dx, c_FastGx[FAST_H - 1], sx);
+		field_mul_u32(acc, acc, dx);
+
+		// Single warp-cooperative ModInv per 32 * (FAST_H + 1) denominators
+		uint32_t inv_acc[8];
+		warp_batch_invert_u32(inv_acc, acc, warp_smem);
+
+		// Backward pass: unwind j = FAST_H - 1 .. 0 and evaluate P +/- (j+1)G via single Hash160 site
+#pragma unroll 1
+		for (int j = FAST_H - 1; j >= 0; j--) {
+			uint4 v_lo = d_Prefix[(j * 2 + 0) * nbThread + tid];
+			uint4 v_hi = d_Prefix[(j * 2 + 1) * nbThread + tid];
+			uint32_t c_prev[8] = { v_lo.x, v_lo.y, v_lo.z, v_lo.w, v_hi.x, v_hi.y, v_hi.z, v_hi.w };
+			uint32_t inv_j[8], S[8];
+
+			field_mul_u32(inv_j, c_prev, inv_acc);
+			field_sub_u32(dx, c_FastGx[j], sx);
+			field_mul_u32(inv_acc, inv_acc, dx);
+
+			field_add_u32(S, sx, c_FastGx[j]);
+
+#pragma unroll 1
+			for (int sign = 0; sign < 2; sign++) {
+				uint32_t dy[8], lam[8], lam2[8], px_out[8], py_out[8];
+				if (sign == 0) {
+					field_sub_u32(dy, c_FastGy[j], sy);
+				} else {
+					field_add_u32(dy, sy, c_FastGy[j]);
+					field_neg_u32(dy, dy);
+				}
+				field_mul_u32(lam, dy, inv_j);
+				field_sqr_u32(lam2, lam);
+				field_sub_u32(px_out, lam2, S);
+				field_normalize_u32(px_out);
+				field_sub_u32(py_out, c_FastGx[j], px_out);
+				field_mul_u32(py_out, py_out, lam);
+				if (sign == 0) {
+					field_sub_u32(py_out, py_out, c_FastGy[j]);
+				} else {
+					field_add_u32(py_out, py_out, c_FastGy[j]);
+				}
+				uint32_t isOdd = (py_out[0] ^ field_ge_p_u32(py_out)) & 1u;
+				if (check_comp_p2pkh_u32(px_out, isOdd)) {
+					uint32_t localIdx = (sign == 0) ? (uint32_t)(FAST_H + j + 1) : (uint32_t)(FAST_H - j - 1);
+					record_fast_match(d_MatchBuf, tid, waveOffsetBase + w, localIdx);
+				}
+			}
+		}
+
+		// Advance center anchor point: (sx, sy) += (c_FastWaveGx, c_FastWaveGy)
+		{
+			uint32_t dy[8], lam[8], lam2[8], nx[8], ny[8], S[8];
+			field_add_u32(S, sx, c_FastWaveGx);
+			field_sub_u32(dy, c_FastWaveGy, sy);
+			field_mul_u32(lam, dy, inv_acc);
+			field_sqr_u32(lam2, lam);
+			field_sub_u32(nx, lam2, S);
+			field_normalize_u32(nx);
+			field_sub_u32(ny, c_FastWaveGx, nx);
+			field_mul_u32(ny, ny, lam);
+			field_sub_u32(ny, ny, c_FastWaveGy);
+			field_normalize_u32(ny);
+			copy256_u32(sx, nx);
+			copy256_u32(sy, ny);
+		}
+	}
+
+#pragma unroll
+	for (int i = 0; i < 8; i++) {
+		d_Px[i * nbThread + tid] = sx[i];
+		d_Py[i * nbThread + tid] = sy[i];
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 7. Exact Guarded Fallback Kernel (Near-Zero & Near-Order Safety)
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ void ec_affine_add_guarded_u32(
+	uint32_t rx[8], uint32_t ry[8], bool& rInf,
+	const uint32_t px[8], const uint32_t py[8], bool pInf,
+	const uint32_t qx[8], const uint32_t qy[8])
+{
+	if (pInf) {
+		copy256_u32(rx, qx);
+		copy256_u32(ry, qy);
+		rInf = false;
+		return;
+	}
+
+	uint32_t dx[8];
+	field_sub_u32(dx, qx, px);
+	if (field_is_zero_u32(dx)) {
+		uint32_t ysum[8];
+		field_add_u32(ysum, py, qy);
+		if (field_is_zero_u32(ysum) || field_is_zero_u32(py)) {
+#pragma unroll
+			for (int i = 0; i < 8; i++) { rx[i] = 0u; ry[i] = 0u; }
+			rInf = true;
+			return;
+		}
+		// P == Q -> exact EC point doubling
+		uint32_t x2[8], num[8], den[8], inv[8], lam[8], lam2[8], S[8], nx[8], ny[8];
+		field_sqr_u32(x2, px);
+		field_add_u32(num, x2, x2);
+		field_add_u32(num, num, x2);
+		field_add_u32(den, py, py);
+		modinv_safegcd_local_u32(inv, den);
+		field_mul_u32(lam, num, inv);
+		field_sqr_u32(lam2, lam);
+		field_add_u32(S, px, px);
+		field_sub_u32(nx, lam2, S);
+		field_normalize_u32(nx);
+		field_sub_u32(ny, px, nx);
+		field_mul_u32(ny, ny, lam);
+		field_sub_u32(ny, ny, py);
+		field_normalize_u32(ny);
+		copy256_u32(rx, nx);
+		copy256_u32(ry, ny);
+		rInf = false;
+		return;
+	}
+
+	uint32_t inv[8], dy[8], lam[8], lam2[8], S[8], nx[8], ny[8];
+	modinv_safegcd_local_u32(inv, dx);
+	field_sub_u32(dy, qy, py);
+	field_mul_u32(lam, dy, inv);
+	field_sqr_u32(lam2, lam);
+	field_add_u32(S, px, qx);
+	field_sub_u32(nx, lam2, S);
+	field_normalize_u32(nx);
+	field_sub_u32(ny, qx, nx);
+	field_mul_u32(ny, ny, lam);
+	field_sub_u32(ny, ny, qy);
+	field_normalize_u32(ny);
+	copy256_u32(rx, nx);
+	copy256_u32(ry, ny);
+	rInf = false;
+}
+
+__global__ void compute_p2pkh_single_guarded_kernel(
+	uint32_t* __restrict__ d_Px,
+	uint32_t* __restrict__ d_Py,
+	uint32_t nbThread,
+	uint32_t waveOffsetBase,
+	uint32_t numWaves,
+	FastMatchBuffer* __restrict__ d_MatchBuf)
+{
+	const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+	if (tid >= nbThread) return;
+
+	uint32_t sx[8], sy[8];
+#pragma unroll
+	for (int i = 0; i < 8; i++) {
+		sx[i] = d_Px[i * nbThread + tid];
+		sy[i] = d_Py[i * nbThread + tid];
+	}
+	bool pInf = field_is_zero_u32(sx) && field_is_zero_u32(sy);
+
+	for (uint32_t w = 0; w < numWaves; w++) {
+		if (!pInf) {
+			uint32_t px_c[8];
+			copy256_u32(px_c, sx);
+			field_normalize_u32(px_c);
+			uint32_t odd_c = (sy[0] ^ field_ge_p_u32(sy)) & 1u;
+			if (check_comp_p2pkh_u32(px_c, odd_c)) {
+				record_fast_match(d_MatchBuf, tid, waveOffsetBase + w, (uint32_t)FAST_H);
+			}
+		}
+
+		for (int j = 0; j < FAST_H; j++) {
+			uint32_t gx[8], gy[8], gy_neg[8], ox[8], oy[8];
+#pragma unroll
+			for (int i = 0; i < 8; i++) {
+				gx[i] = c_FastGx[j][i];
+				gy[i] = c_FastGy[j][i];
+			}
+			field_neg_u32(gy_neg, gy);
+
+			bool oInf = false;
+			ec_affine_add_guarded_u32(ox, oy, oInf, sx, sy, pInf, gx, gy);
+			if (!oInf && check_comp_p2pkh_u32(ox, oy[0] & 1u)) {
+				record_fast_match(d_MatchBuf, tid, waveOffsetBase + w, (uint32_t)(FAST_H + j + 1));
+			}
+
+			oInf = false;
+			ec_affine_add_guarded_u32(ox, oy, oInf, sx, sy, pInf, gx, gy_neg);
+			if (!oInf && check_comp_p2pkh_u32(ox, oy[0] & 1u)) {
+				record_fast_match(d_MatchBuf, tid, waveOffsetBase + w, (uint32_t)(FAST_H - j - 1));
+			}
+		}
+
+		uint32_t wx[8], wy[8], nx[8], ny[8];
+#pragma unroll
+		for (int i = 0; i < 8; i++) {
+			wx[i] = c_FastWaveGx[i];
+			wy[i] = c_FastWaveGy[i];
+		}
+		ec_affine_add_guarded_u32(nx, ny, pInf, sx, sy, pInf, wx, wy);
+		copy256_u32(sx, nx);
+		copy256_u32(sy, ny);
+	}
+
+	if (pInf) {
+#pragma unroll
+		for (int i = 0; i < 8; i++) { sx[i] = 0u; sy[i] = 0u; }
+	}
+#pragma unroll
+	for (int i = 0; i < 8; i++) {
+		d_Px[i * nbThread + tid] = sx[i];
+		d_Py[i * nbThread + tid] = sy[i];
+	}
+}
+
+#endif // GPUP2PKHFAST_CUH

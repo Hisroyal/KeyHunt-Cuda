@@ -74,6 +74,22 @@ public:
 
 	int GetNbThread();
 	int GetGroupSize();
+	int GetGridSizeX() const;
+	int GetGridSizeY() const;
+
+	// Dedicated compressed BTC single-target P2PKH fast path
+	bool IsFastP2PKH() const;
+	int GetFastGroupSize() const;
+	bool InitFastRange(Secp256K1* secp, const Int& rangeStart, const Int& rangeEnd, Int& totalWavesOut);
+	bool LaunchFastWavesAsync(int slot, uint32_t waveOffsetBase, uint32_t numWaves, bool guarded);
+	bool RecordFastEvent(int slot);
+	bool QueryFastEvent(int slot);
+	bool SyncFastEvent(int slot);
+	bool SyncFastStream();
+	uint32_t PeekFastMatchCount(int slot) const;
+	void CollectFastMatches(int slot, const Int& rangeStart, const Int& rangeEnd,
+		const Int& batchWaveBase, std::vector<Int>& matchedPrivKeys);
+	void ResetFastMatches(int slot);
 
 	//bool Check(Secp256K1 *secp);
 	std::string deviceName;
@@ -83,6 +99,7 @@ public:
 
 private:
 	void InitGenratorTable(Secp256K1* secp);
+	void InitFastP2PKH(Secp256K1* secp, const uint32_t* hash160, int nbThreadGroup, int nbThreadPerGroup, int gpuId, bool autoTune);
 
 	bool callKernelSEARCH_MODE_MA();
 	bool callKernelSEARCH_MODE_SA();
@@ -93,6 +110,10 @@ private:
 
 	int nbThread;
 	int nbThreadPerGroup;
+	int nbThreadGroup;
+	int gpuId;
+	int smMajor;
+	bool fastP2PKH;
 
 	uint32_t* inputHashORxpoint;
 	uint32_t* inputHashORxpointPinned;
@@ -112,6 +133,15 @@ private:
 
 	uint64_t* _Gx;
 	uint64_t* _Gy;
+
+	// Fast P2PKH SoA state & zero-copy stream resources (opaque CUDA handles for host TUs)
+	uint32_t* d_FastPx;
+	uint32_t* d_FastPy;
+	void* d_FastPrefix;
+	void* fastMatchHost[2];
+	void* fastMatchDev[2];
+	void* fastStream;
+	void* fastEvents[2];
 
 	bool initialised;
 	uint32_t compMode;
