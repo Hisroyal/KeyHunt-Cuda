@@ -637,15 +637,15 @@ static void launchFastP2PKHKernel(int grid, int blk, size_t smemBytes, cudaStrea
 {
 	if (blk <= 128) {
 		compute_p2pkh_single_fast_kernel<128, FAST_MIN_BLOCKS><<<grid, blk, smemBytes, st>>>(
-			px, py, prefix, threads, wBase, nWaves, mBuf);
+			px, py, prefix, threads, wBase, nWaves, 1u, mBuf);
 	}
 	else if (blk <= 256) {
 		compute_p2pkh_single_fast_kernel<256, 2><<<grid, blk, smemBytes, st>>>(
-			px, py, prefix, threads, wBase, nWaves, mBuf);
+			px, py, prefix, threads, wBase, nWaves, 1u, mBuf);
 	}
 	else {
 		compute_p2pkh_single_fast_kernel<512, 1><<<grid, blk, smemBytes, st>>>(
-			px, py, prefix, threads, wBase, nWaves, mBuf);
+			px, py, prefix, threads, wBase, nWaves, 1u, mBuf);
 	}
 }
 

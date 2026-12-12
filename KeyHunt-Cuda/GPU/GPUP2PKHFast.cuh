@@ -827,6 +827,7 @@ __device__ __forceinline__ uint32_t fast_rmd_f2(uint32_t x, uint32_t y, uint32_t
 __device__ __forceinline__ uint32_t fast_rmd_f3(uint32_t x, uint32_t y, uint32_t z) { uint32_t r; asm("lop3.b32 %0, %1, %2, %3, 0x59;" : "=r"(r) : "r"(x), "r"(y), "r"(z)); return r; }
 __device__ __forceinline__ uint32_t fast_rmd_f4(uint32_t x, uint32_t y, uint32_t z) { uint32_t r; asm("lop3.b32 %0, %1, %2, %3, 0xE4;" : "=r"(r) : "r"(x), "r"(y), "r"(z)); return r; }
 __device__ __forceinline__ uint32_t fast_rmd_f5(uint32_t x, uint32_t y, uint32_t z) { uint32_t r; asm("lop3.b32 %0, %1, %2, %3, 0x2D;" : "=r"(r) : "r"(x), "r"(y), "r"(z)); return r; }
+__device__ __forceinline__ uint32_t fast_imad_add_u32(uint32_t a, uint32_t b, uint32_t one) { uint32_t r; asm("mad.lo.u32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(one), "r"(b)); return r; }
 
 #define FAST_SHA_STEP_K(a, b, c, d, e, f, g, h, k, w) do { \
 	uint32_t t1 = (h) + (w) + (k) + fast_sha_S1(e) + fast_lop3_ch(e, f, g); \
@@ -1067,6 +1068,246 @@ __device__ __forceinline__ bool check_comp_p2pkh_u32(const uint32_t px[8], uint3
 
 __device__ __noinline__ bool check_comp_p2pkh_cold_u32(const uint32_t px[8], uint32_t isOdd) {
 	return check_comp_p2pkh_u32(px, isOdd);
+}
+
+__device__ __forceinline__ bool check_comp_p2pkh_imad_u32(const uint32_t px[8], uint32_t isOdd, uint32_t one) {
+	uint32_t x0, x1, x2, x3, x4, x5, x6, x7;
+	{
+		uint32_t w0 = __byte_perm(px[7], 0x02u + isOdd, 0x4321);
+		uint32_t w1 = __byte_perm(px[7], px[6], 0x0765);
+		uint32_t w2 = __byte_perm(px[6], px[5], 0x0765);
+		uint32_t w3 = __byte_perm(px[5], px[4], 0x0765);
+		uint32_t w4 = __byte_perm(px[4], px[3], 0x0765);
+		uint32_t w5 = __byte_perm(px[3], px[2], 0x0765);
+		uint32_t w6 = __byte_perm(px[2], px[1], 0x0765);
+		uint32_t w7 = __byte_perm(px[1], px[0], 0x0765);
+		uint32_t w8 = __byte_perm(px[0], 0x80u, 0x0456);
+
+		uint32_t a = 0x6a09e667u, b = 0xbb67ae85u, c = 0x3c6ef372u, d = 0xa54ff53au;
+		uint32_t e = 0x510e527fu, f = 0x9b05688cu, g = 0x1f83d9abu, h = 0x5be0cd19u;
+
+		auto sha_step_k = [&](uint32_t aa, uint32_t bb, uint32_t cc, uint32_t& dd,
+			uint32_t ee, uint32_t ff, uint32_t gg, uint32_t& hh, uint32_t k, uint32_t w) {
+			uint32_t hwk = fast_imad_add_u32(fast_imad_add_u32(hh, k, one), w, one);
+			uint32_t sc  = fast_imad_add_u32(fast_sha_S1(ee), fast_lop3_ch(ee, ff, gg), one);
+			uint32_t t1  = fast_imad_add_u32(hwk, sc, one);
+			uint32_t t2  = fast_imad_add_u32(fast_sha_S0(aa), fast_lop3_maj(aa, bb, cc), one);
+			dd = fast_imad_add_u32(dd, t1, one);
+			hh = fast_imad_add_u32(t1, t2, one);
+		};
+		auto sha_step_k0 = [&](uint32_t aa, uint32_t bb, uint32_t cc, uint32_t& dd,
+			uint32_t ee, uint32_t ff, uint32_t gg, uint32_t& hh, uint32_t k) {
+			uint32_t hk = fast_imad_add_u32(hh, k, one);
+			uint32_t sc = fast_imad_add_u32(fast_sha_S1(ee), fast_lop3_ch(ee, ff, gg), one);
+			uint32_t t1 = fast_imad_add_u32(hk, sc, one);
+			uint32_t t2 = fast_imad_add_u32(fast_sha_S0(aa), fast_lop3_maj(aa, bb, cc), one);
+			dd = fast_imad_add_u32(dd, t1, one);
+			hh = fast_imad_add_u32(t1, t2, one);
+		};
+		auto sha_w3 = [&](uint32_t wv, uint32_t s1, uint32_t wk, uint32_t s0) {
+			return fast_imad_add_u32(fast_imad_add_u32(wv, wk, one), fast_imad_add_u32(s1, s0, one), one);
+		};
+
+		{ uint32_t t1 = w0 + 0xF377ED68u; d += t1; h = t1 + 0x08909AE5u; }
+		{
+			uint32_t sc1 = fast_imad_add_u32(fast_sha_S1(d), fast_lop3_ch(d, e, f), one);
+			uint32_t t1  = fast_imad_add_u32(fast_imad_add_u32(w1, 0x90BB1E3Cu, one), sc1, one);
+			uint32_t t2  = fast_imad_add_u32(fast_sha_S0(h), fast_lop3_maj(h, a, b), one);
+			c = fast_imad_add_u32(c, t1, one);
+			g = fast_imad_add_u32(t1, t2, one);
+		}
+		{
+			uint32_t sc2 = fast_imad_add_u32(fast_sha_S1(c), fast_lop3_ch(c, d, e), one);
+			uint32_t t1  = fast_imad_add_u32(fast_imad_add_u32(w2, 0x50C6645Bu, one), sc2, one);
+			uint32_t t2  = fast_imad_add_u32(fast_sha_S0(g), fast_lop3_maj(g, h, a), one);
+			b = fast_imad_add_u32(b, t1, one);
+			f = fast_imad_add_u32(t1, t2, one);
+		}
+		{
+			uint32_t sc3 = fast_imad_add_u32(fast_sha_S1(b), fast_lop3_ch(b, c, d), one);
+			uint32_t t1  = fast_imad_add_u32(fast_imad_add_u32(w3, 0x3AC42E24u, one), sc3, one);
+			uint32_t t2  = fast_imad_add_u32(fast_sha_S0(f), fast_lop3_maj(f, g, h), one);
+			a = fast_imad_add_u32(a, t1, one);
+			e = fast_imad_add_u32(t1, t2, one);
+		}
+
+		sha_step_k (e, f, g, h, a, b, c, d, 0x3956C25Bu, w4);
+		sha_step_k (d, e, f, g, h, a, b, c, 0x59F111F1u, w5);
+		sha_step_k (c, d, e, f, g, h, a, b, 0x923F82A4u, w6);
+		sha_step_k (b, c, d, e, f, g, h, a, 0xAB1C5ED5u, w7);
+		sha_step_k (a, b, c, d, e, f, g, h, 0xD807AA98u, w8);
+		sha_step_k0(h, a, b, c, d, e, f, g, 0x12835B01u);
+		sha_step_k0(g, h, a, b, c, d, e, f, 0x243185BEu);
+		sha_step_k0(f, g, h, a, b, c, d, e, 0x550C7DC3u);
+		sha_step_k0(e, f, g, h, a, b, c, d, 0x72BE5D74u);
+		sha_step_k0(d, e, f, g, h, a, b, c, 0x80DEB1FEu);
+		sha_step_k0(c, d, e, f, g, h, a, b, 0x9BDC06A7u);
+		sha_step_k0(b, c, d, e, f, g, h, a, 0xC19BF27Cu);
+
+		uint32_t w9, w10, w11, w12, w13, w14, w15;
+		w0  = fast_imad_add_u32(w0, fast_sha_s0(w1), one);                                                        sha_step_k(a, b, c, d, e, f, g, h, 0xE49B69C1u, w0);
+		w1  = fast_imad_add_u32(fast_imad_add_u32(w1, 0x00A50000u, one), fast_sha_s0(w2), one);                 sha_step_k(h, a, b, c, d, e, f, g, 0xEFBE4786u, w1);
+		w2  = fast_imad_add_u32(w2, fast_imad_add_u32(fast_sha_s0(w3), fast_sha_s1(w0), one), one);              sha_step_k(g, h, a, b, c, d, e, f, 0x0FC19DC6u, w2);
+		w3  = fast_imad_add_u32(w3, fast_imad_add_u32(fast_sha_s0(w4), fast_sha_s1(w1), one), one);              sha_step_k(f, g, h, a, b, c, d, e, 0x240CA1CCu, w3);
+		w4  = fast_imad_add_u32(w4, fast_imad_add_u32(fast_sha_s0(w5), fast_sha_s1(w2), one), one);              sha_step_k(e, f, g, h, a, b, c, d, 0x2DE92C6Fu, w4);
+		w5  = fast_imad_add_u32(w5, fast_imad_add_u32(fast_sha_s0(w6), fast_sha_s1(w3), one), one);              sha_step_k(d, e, f, g, h, a, b, c, 0x4A7484AAu, w5);
+		w6  = fast_imad_add_u32(fast_imad_add_u32(w6, 0x00000108u, one), fast_imad_add_u32(fast_sha_s0(w7), fast_sha_s1(w4), one), one); sha_step_k(c, d, e, f, g, h, a, b, 0x5CB0A9DCu, w6);
+		w7  = sha_w3(w7, fast_sha_s1(w5), w0, fast_sha_s0(w8));                                                  sha_step_k(b, c, d, e, f, g, h, a, 0x76F988DAu, w7);
+		w8  = fast_imad_add_u32(fast_imad_add_u32(w8, w1, one), fast_sha_s1(w6), one);                          sha_step_k(a, b, c, d, e, f, g, h, 0x983E5152u, w8);
+		w9  = fast_imad_add_u32(w2, fast_sha_s1(w7), one);                                                       sha_step_k(h, a, b, c, d, e, f, g, 0xA831C66Du, w9);
+		w10 = fast_imad_add_u32(w3, fast_sha_s1(w8), one);                                                       sha_step_k(g, h, a, b, c, d, e, f, 0xB00327C8u, w10);
+		w11 = fast_imad_add_u32(w4, fast_sha_s1(w9), one);                                                       sha_step_k(f, g, h, a, b, c, d, e, 0xBF597FC7u, w11);
+		w12 = fast_imad_add_u32(w5, fast_sha_s1(w10), one);                                                      sha_step_k(e, f, g, h, a, b, c, d, 0xC6E00BF3u, w12);
+		w13 = fast_imad_add_u32(w6, fast_sha_s1(w11), one);                                                      sha_step_k(d, e, f, g, h, a, b, c, 0xD5A79147u, w13);
+		w14 = fast_imad_add_u32(fast_imad_add_u32(w7, 0x10420023u, one), fast_sha_s1(w12), one);                 sha_step_k(c, d, e, f, g, h, a, b, 0x06CA6351u, w14);
+		w15 = sha_w3(w8, fast_sha_s1(w13), 0x00000108u, fast_sha_s0(w0));                                        sha_step_k(b, c, d, e, f, g, h, a, 0x14292967u, w15);
+
+#define FAST_SHA_IMAD_BLK(k0,k1,k2,k3,k4,k5,k6,k7,k8,k9,k10,k11,k12,k13,k14,k15) \
+		w0  = sha_w3(w0,  fast_sha_s1(w14), w9,  fast_sha_s0(w1));  sha_step_k(a, b, c, d, e, f, g, h, k0,  w0); \
+		w1  = sha_w3(w1,  fast_sha_s1(w15), w10, fast_sha_s0(w2));  sha_step_k(h, a, b, c, d, e, f, g, k1,  w1); \
+		w2  = sha_w3(w2,  fast_sha_s1(w0),  w11, fast_sha_s0(w3));  sha_step_k(g, h, a, b, c, d, e, f, k2,  w2); \
+		w3  = sha_w3(w3,  fast_sha_s1(w1),  w12, fast_sha_s0(w4));  sha_step_k(f, g, h, a, b, c, d, e, k3,  w3); \
+		w4  = sha_w3(w4,  fast_sha_s1(w2),  w13, fast_sha_s0(w5));  sha_step_k(e, f, g, h, a, b, c, d, k4,  w4); \
+		w5  = sha_w3(w5,  fast_sha_s1(w3),  w14, fast_sha_s0(w6));  sha_step_k(d, e, f, g, h, a, b, c, k5,  w5); \
+		w6  = sha_w3(w6,  fast_sha_s1(w4),  w15, fast_sha_s0(w7));  sha_step_k(c, d, e, f, g, h, a, b, k6,  w6); \
+		w7  = sha_w3(w7,  fast_sha_s1(w5),  w0,  fast_sha_s0(w8));  sha_step_k(b, c, d, e, f, g, h, a, k7,  w7); \
+		w8  = sha_w3(w8,  fast_sha_s1(w6),  w1,  fast_sha_s0(w9));  sha_step_k(a, b, c, d, e, f, g, h, k8,  w8); \
+		w9  = sha_w3(w9,  fast_sha_s1(w7),  w2,  fast_sha_s0(w10)); sha_step_k(h, a, b, c, d, e, f, g, k9,  w9); \
+		w10 = sha_w3(w10, fast_sha_s1(w8),  w3,  fast_sha_s0(w11)); sha_step_k(g, h, a, b, c, d, e, f, k10, w10); \
+		w11 = sha_w3(w11, fast_sha_s1(w9),  w4,  fast_sha_s0(w12)); sha_step_k(f, g, h, a, b, c, d, e, k11, w11); \
+		w12 = sha_w3(w12, fast_sha_s1(w10), w5,  fast_sha_s0(w13)); sha_step_k(e, f, g, h, a, b, c, d, k12, w12); \
+		w13 = sha_w3(w13, fast_sha_s1(w11), w6,  fast_sha_s0(w14)); sha_step_k(d, e, f, g, h, a, b, c, k13, w13); \
+		w14 = sha_w3(w14, fast_sha_s1(w12), w7,  fast_sha_s0(w15)); sha_step_k(c, d, e, f, g, h, a, b, k14, w14); \
+		w15 = sha_w3(w15, fast_sha_s1(w13), w8,  fast_sha_s0(w0));  sha_step_k(b, c, d, e, f, g, h, a, k15, w15);
+
+		FAST_SHA_IMAD_BLK(0x27B70A85u, 0x2E1B2138u, 0x4D2C6DFCu, 0x53380D13u, 0x650A7354u, 0x766A0ABBu, 0x81C2C92Eu, 0x92722C85u,
+		                  0xA2BFE8A1u, 0xA81A664Bu, 0xC24B8B70u, 0xC76C51A3u, 0xD192E819u, 0xD6990624u, 0xF40E3585u, 0x106AA070u);
+		FAST_SHA_IMAD_BLK(0x19A4C116u, 0x1E376C08u, 0x2748774Cu, 0x34B0BCB5u, 0x391C0CB3u, 0x4ED8AA4Au, 0x5B9CCA4Fu, 0x682E6FF3u,
+		                  0x748F82EEu, 0x78A5636Fu, 0x84C87814u, 0x8CC70208u, 0x90BEFFFAu, 0xA4506CEBu, 0xBEF9A3F7u, 0xC67178F2u);
+#undef FAST_SHA_IMAD_BLK
+
+		x0 = __byte_perm(fast_imad_add_u32(0x6a09e667u, a, one), 0, 0x0123);
+		x1 = __byte_perm(fast_imad_add_u32(0xbb67ae85u, b, one), 0, 0x0123);
+		x2 = __byte_perm(fast_imad_add_u32(0x3c6ef372u, c, one), 0, 0x0123);
+		x3 = __byte_perm(fast_imad_add_u32(0xa54ff53au, d, one), 0, 0x0123);
+		x4 = __byte_perm(fast_imad_add_u32(0x510e527fu, e, one), 0, 0x0123);
+		x5 = __byte_perm(fast_imad_add_u32(0x9b05688cu, f, one), 0, 0x0123);
+		x6 = __byte_perm(fast_imad_add_u32(0x1f83d9abu, g, one), 0, 0x0123);
+		x7 = __byte_perm(fast_imad_add_u32(0x5be0cd19u, h, one), 0, 0x0123);
+	}
+
+	uint32_t a1 = 0x67452301u, b1 = 0xEFCDAB89u, c1 = 0x98BADCFEu, d1 = 0x10325476u, e1 = 0xC3D2E1F0u;
+	uint32_t a2 = 0x67452301u, b2 = 0xEFCDAB89u, c2 = 0x98BADCFEu, d2 = 0x10325476u, e2 = 0xC3D2E1F0u;
+
+	a1 = fast_rotl32(0xCE8A4602u + x0, 11) + e1; c1 = 0xEB73FA62u;
+	a2 = fast_rotl32(0xC81A035Du + x5, 8) + e2;  c2 = 0xEB73FA62u;
+	e1 = fast_rotl32(e1 + x1 + (a1 ^ 0x04BE51EBu), 14) + d1; b1 = 0x36AE27BFu;
+	e2 = fast_rotl32(0x14756ED6u + (a2 ^ 0xFFCDAF9Du), 9) + d2; b2 = 0x36AE27BFu;
+	FAST_RMD_STEP_XONLY(d1,e1,a1,b1,c1, fast_rmd_f1(e1,a1,b1), x2, 15);
+	d2 = fast_rotl32(0x60D4E05Cu + x7 + fast_rmd_f5(e2,a2,b2), 9) + c2; a2 = fast_rotl32(a2, 10);
+	FAST_RMD_STEP_XONLY(c1,d1,e1,a1,b1, fast_rmd_f1(d1,e1,a1), x3, 12);
+	c2 = fast_rotl32(0x3C168648u + x0 + fast_rmd_f5(d2,e2,a2), 11) + b2; e2 = fast_rotl32(e2, 10);
+	FAST_RMD_STEP_XONLY(b1,c1,d1,e1,a1, fast_rmd_f1(c1,d1,e1), x4, 5);
+	b2 = fast_rotl32(0x8750B3A5u + fast_rmd_f5(c2,d2,e2), 13) + a2; d2 = fast_rotl32(d2, 10);
+	FAST_RMD_STEP_XONLY(a1,b1,c1,d1,e1, fast_rmd_f1(b1,c1,d1), x5, 8);    FAST_RMD_STEP_XK   (a2,b2,c2,d2,e2, fast_rmd_f5(b2,c2,d2), x2, 0x50A28BE6u, 15);
+	FAST_RMD_STEP_XONLY(e1,a1,b1,c1,d1, fast_rmd_f1(a1,b1,c1), x6, 7);    FAST_RMD_STEP_KONLY(e2,a2,b2,c2,d2, fast_rmd_f5(a2,b2,c2), 0x50A28BE6u, 15);
+	FAST_RMD_STEP_XONLY(d1,e1,a1,b1,c1, fast_rmd_f1(e1,a1,b1), x7, 9);    FAST_RMD_STEP_XK   (d2,e2,a2,b2,c2, fast_rmd_f5(e2,a2,b2), x4, 0x50A28BE6u, 5);
+	FAST_RMD_STEP_KONLY(c1,d1,e1,a1,b1, fast_rmd_f1(d1,e1,a1), 0x80u, 11);FAST_RMD_STEP_KONLY(c2,d2,e2,a2,b2, fast_rmd_f5(d2,e2,a2), 0x50A28BE6u, 7);
+	FAST_RMD_STEP_ZERO (b1,c1,d1,e1,a1, fast_rmd_f1(c1,d1,e1), 13);       FAST_RMD_STEP_XK   (b2,c2,d2,e2,a2, fast_rmd_f5(c2,d2,e2), x6, 0x50A28BE6u, 7);
+	FAST_RMD_STEP_ZERO (a1,b1,c1,d1,e1, fast_rmd_f1(b1,c1,d1), 14);       FAST_RMD_STEP_KONLY(a2,b2,c2,d2,e2, fast_rmd_f5(b2,c2,d2), 0x50A28BE6u, 8);
+	FAST_RMD_STEP_ZERO (e1,a1,b1,c1,d1, fast_rmd_f1(a1,b1,c1), 15);       FAST_RMD_STEP_KONLY(e2,a2,b2,c2,d2, fast_rmd_f5(a2,b2,c2), 0x50A28C66u, 11);
+	FAST_RMD_STEP_ZERO (d1,e1,a1,b1,c1, fast_rmd_f1(e1,a1,b1), 6);        FAST_RMD_STEP_XK   (d2,e2,a2,b2,c2, fast_rmd_f5(e2,a2,b2), x1, 0x50A28BE6u, 14);
+	FAST_RMD_STEP_ZERO (c1,d1,e1,a1,b1, fast_rmd_f1(d1,e1,a1), 7);        FAST_RMD_STEP_KONLY(c2,d2,e2,a2,b2, fast_rmd_f5(d2,e2,a2), 0x50A28BE6u, 14);
+	FAST_RMD_STEP_KONLY(b1,c1,d1,e1,a1, fast_rmd_f1(c1,d1,e1), 0x100u, 9);FAST_RMD_STEP_XK   (b2,c2,d2,e2,a2, fast_rmd_f5(c2,d2,e2), x3, 0x50A28BE6u, 12);
+	FAST_RMD_STEP_ZERO (a1,b1,c1,d1,e1, fast_rmd_f1(b1,c1,d1), 8);        FAST_RMD_STEP_KONLY(a2,b2,c2,d2,e2, fast_rmd_f5(b2,c2,d2), 0x50A28BE6u, 6);
+
+	FAST_RMD_STEP_XK   (e1,a1,b1,c1,d1, fast_rmd_f2(a1,b1,c1), x7, 0x5A827999u, 7); FAST_RMD_STEP_XK   (e2,a2,b2,c2,d2, fast_rmd_f4(a2,b2,c2), x6, 0x5C4DD124u, 9);
+	FAST_RMD_STEP_XK   (d1,e1,a1,b1,c1, fast_rmd_f2(e1,a1,b1), x4, 0x5A827999u, 6); FAST_RMD_STEP_KONLY(d2,e2,a2,b2,c2, fast_rmd_f4(e2,a2,b2), 0x5C4DD124u, 13);
+	FAST_RMD_STEP_KONLY(c1,d1,e1,a1,b1, fast_rmd_f2(d1,e1,a1), 0x5A827999u, 8);     FAST_RMD_STEP_XK   (c2,d2,e2,a2,b2, fast_rmd_f4(d2,e2,a2), x3, 0x5C4DD124u, 15);
+	FAST_RMD_STEP_XK   (b1,c1,d1,e1,a1, fast_rmd_f2(c1,d1,e1), x1, 0x5A827999u, 13);FAST_RMD_STEP_XK   (b2,c2,d2,e2,a2, fast_rmd_f4(c2,d2,e2), x7, 0x5C4DD124u, 7);
+	FAST_RMD_STEP_KONLY(a1,b1,c1,d1,e1, fast_rmd_f2(b1,c1,d1), 0x5A827999u, 11);    FAST_RMD_STEP_XK   (a2,b2,c2,d2,e2, fast_rmd_f4(b2,c2,d2), x0, 0x5C4DD124u, 12);
+	FAST_RMD_STEP_XK   (e1,a1,b1,c1,d1, fast_rmd_f2(a1,b1,c1), x6, 0x5A827999u, 9); FAST_RMD_STEP_KONLY(e2,a2,b2,c2,d2, fast_rmd_f4(a2,b2,c2), 0x5C4DD124u, 8);
+	FAST_RMD_STEP_KONLY(d1,e1,a1,b1,c1, fast_rmd_f2(e1,a1,b1), 0x5A827999u, 7);     FAST_RMD_STEP_XK   (d2,e2,a2,b2,c2, fast_rmd_f4(e2,a2,b2), x5, 0x5C4DD124u, 9);
+	FAST_RMD_STEP_XK   (c1,d1,e1,a1,b1, fast_rmd_f2(d1,e1,a1), x3, 0x5A827999u, 15);FAST_RMD_STEP_KONLY(c2,d2,e2,a2,b2, fast_rmd_f4(d2,e2,a2), 0x5C4DD124u, 11);
+	FAST_RMD_STEP_KONLY(b1,c1,d1,e1,a1, fast_rmd_f2(c1,d1,e1), 0x5A827999u, 7);     FAST_RMD_STEP_KONLY(b2,c2,d2,e2,a2, fast_rmd_f4(c2,d2,e2), 0x5C4DD224u, 7);
+	FAST_RMD_STEP_XK   (a1,b1,c1,d1,e1, fast_rmd_f2(b1,c1,d1), x0, 0x5A827999u, 12);FAST_RMD_STEP_KONLY(a2,b2,c2,d2,e2, fast_rmd_f4(b2,c2,d2), 0x5C4DD124u, 7);
+	FAST_RMD_STEP_KONLY(e1,a1,b1,c1,d1, fast_rmd_f2(a1,b1,c1), 0x5A827999u, 15);    FAST_RMD_STEP_KONLY(e2,a2,b2,c2,d2, fast_rmd_f4(a2,b2,c2), 0x5C4DD1A4u, 12);
+	FAST_RMD_STEP_XK   (d1,e1,a1,b1,c1, fast_rmd_f2(e1,a1,b1), x5, 0x5A827999u, 9); FAST_RMD_STEP_KONLY(d2,e2,a2,b2,c2, fast_rmd_f4(e2,a2,b2), 0x5C4DD124u, 7);
+	FAST_RMD_STEP_XK   (c1,d1,e1,a1,b1, fast_rmd_f2(d1,e1,a1), x2, 0x5A827999u, 11);FAST_RMD_STEP_XK   (c2,d2,e2,a2,b2, fast_rmd_f4(d2,e2,a2), x4, 0x5C4DD124u, 6);
+	FAST_RMD_STEP_KONLY(b1,c1,d1,e1,a1, fast_rmd_f2(c1,d1,e1), 0x5A827A99u, 7);     FAST_RMD_STEP_KONLY(b2,c2,d2,e2,a2, fast_rmd_f4(c2,d2,e2), 0x5C4DD124u, 15);
+	FAST_RMD_STEP_KONLY(a1,b1,c1,d1,e1, fast_rmd_f2(b1,c1,d1), 0x5A827999u, 13);    FAST_RMD_STEP_XK   (a2,b2,c2,d2,e2, fast_rmd_f4(b2,c2,d2), x1, 0x5C4DD124u, 13);
+	FAST_RMD_STEP_KONLY(e1,a1,b1,c1,d1, fast_rmd_f2(a1,b1,c1), 0x5A827A19u, 12);    FAST_RMD_STEP_XK   (e2,a2,b2,c2,d2, fast_rmd_f4(a2,b2,c2), x2, 0x5C4DD124u, 11);
+
+	FAST_RMD_STEP_XK   (d1,e1,a1,b1,c1, fast_rmd_f3(e1,a1,b1), x3, 0x6ED9EBA1u, 11);FAST_RMD_STEP_KONLY(d2,e2,a2,b2,c2, fast_rmd_f3(e2,a2,b2), 0x6D703EF3u, 9);
+	FAST_RMD_STEP_KONLY(c1,d1,e1,a1,b1, fast_rmd_f3(d1,e1,a1), 0x6ED9EBA1u, 13);    FAST_RMD_STEP_XK   (c2,d2,e2,a2,b2, fast_rmd_f3(d2,e2,a2), x5, 0x6D703EF3u, 7);
+	FAST_RMD_STEP_KONLY(b1,c1,d1,e1,a1, fast_rmd_f3(c1,d1,e1), 0x6ED9ECA1u, 6);     FAST_RMD_STEP_XK   (b2,c2,d2,e2,a2, fast_rmd_f3(c2,d2,e2), x1, 0x6D703EF3u, 15);
+	FAST_RMD_STEP_XK   (a1,b1,c1,d1,e1, fast_rmd_f3(b1,c1,d1), x4, 0x6ED9EBA1u, 7); FAST_RMD_STEP_XK   (a2,b2,c2,d2,e2, fast_rmd_f3(b2,c2,d2), x3, 0x6D703EF3u, 11);
+	FAST_RMD_STEP_KONLY(e1,a1,b1,c1,d1, fast_rmd_f3(a1,b1,c1), 0x6ED9EBA1u, 14);    FAST_RMD_STEP_XK   (e2,a2,b2,c2,d2, fast_rmd_f3(a2,b2,c2), x7, 0x6D703EF3u, 8);
+	FAST_RMD_STEP_KONLY(d1,e1,a1,b1,c1, fast_rmd_f3(e1,a1,b1), 0x6ED9EBA1u, 9);     FAST_RMD_STEP_KONLY(d2,e2,a2,b2,c2, fast_rmd_f3(e2,a2,b2), 0x6D703FF3u, 6);
+	FAST_RMD_STEP_KONLY(c1,d1,e1,a1,b1, fast_rmd_f3(d1,e1,a1), 0x6ED9EC21u, 13);    FAST_RMD_STEP_XK   (c2,d2,e2,a2,b2, fast_rmd_f3(d2,e2,a2), x6, 0x6D703EF3u, 6);
+	FAST_RMD_STEP_XK   (b1,c1,d1,e1,a1, fast_rmd_f3(c1,d1,e1), x1, 0x6ED9EBA1u, 15);FAST_RMD_STEP_KONLY(b2,c2,d2,e2,a2, fast_rmd_f3(c2,d2,e2), 0x6D703EF3u, 14);
+	FAST_RMD_STEP_XK   (a1,b1,c1,d1,e1, fast_rmd_f3(b1,c1,d1), x2, 0x6ED9EBA1u, 14);FAST_RMD_STEP_KONLY(a2,b2,c2,d2,e2, fast_rmd_f3(b2,c2,d2), 0x6D703EF3u, 12);
+	FAST_RMD_STEP_XK   (e1,a1,b1,c1,d1, fast_rmd_f3(a1,b1,c1), x7, 0x6ED9EBA1u, 8); FAST_RMD_STEP_KONLY(e2,a2,b2,c2,d2, fast_rmd_f3(a2,b2,c2), 0x6D703F73u, 13);
+	FAST_RMD_STEP_XK   (d1,e1,a1,b1,c1, fast_rmd_f3(e1,a1,b1), x0, 0x6ED9EBA1u, 13);FAST_RMD_STEP_KONLY(d2,e2,a2,b2,c2, fast_rmd_f3(e2,a2,b2), 0x6D703EF3u, 5);
+	FAST_RMD_STEP_XK   (c1,d1,e1,a1,b1, fast_rmd_f3(d1,e1,a1), x6, 0x6ED9EBA1u, 6); FAST_RMD_STEP_XK   (c2,d2,e2,a2,b2, fast_rmd_f3(d2,e2,a2), x2, 0x6D703EF3u, 14);
+	FAST_RMD_STEP_KONLY(b1,c1,d1,e1,a1, fast_rmd_f3(c1,d1,e1), 0x6ED9EBA1u, 5);     FAST_RMD_STEP_KONLY(b2,c2,d2,e2,a2, fast_rmd_f3(c2,d2,e2), 0x6D703EF3u, 13);
+	FAST_RMD_STEP_KONLY(a1,b1,c1,d1,e1, fast_rmd_f3(b1,c1,d1), 0x6ED9EBA1u, 12);    FAST_RMD_STEP_XK   (a2,b2,c2,d2,e2, fast_rmd_f3(b2,c2,d2), x0, 0x6D703EF3u, 13);
+	FAST_RMD_STEP_XK   (e1,a1,b1,c1,d1, fast_rmd_f3(a1,b1,c1), x5, 0x6ED9EBA1u, 7); FAST_RMD_STEP_XK   (e2,a2,b2,c2,d2, fast_rmd_f3(a2,b2,c2), x4, 0x6D703EF3u, 7);
+	FAST_RMD_STEP_KONLY(d1,e1,a1,b1,c1, fast_rmd_f3(e1,a1,b1), 0x6ED9EBA1u, 5);     FAST_RMD_STEP_KONLY(d2,e2,a2,b2,c2, fast_rmd_f3(e2,a2,b2), 0x6D703EF3u, 5);
+
+	FAST_RMD_STEP_XK   (c1,d1,e1,a1,b1, fast_rmd_f4(d1,e1,a1), x1, 0x8F1BBCDCu, 11);FAST_RMD_STEP_KONLY(c2,d2,e2,a2,b2, fast_rmd_f2(d2,e2,a2), 0x7A6D7769u, 15);
+	FAST_RMD_STEP_KONLY(b1,c1,d1,e1,a1, fast_rmd_f4(c1,d1,e1), 0x8F1BBCDCu, 12);    FAST_RMD_STEP_XK   (b2,c2,d2,e2,a2, fast_rmd_f2(c2,d2,e2), x6, 0x7A6D76E9u, 5);
+	FAST_RMD_STEP_KONLY(a1,b1,c1,d1,e1, fast_rmd_f4(b1,c1,d1), 0x8F1BBCDCu, 14);    FAST_RMD_STEP_XK   (a2,b2,c2,d2,e2, fast_rmd_f2(b2,c2,d2), x4, 0x7A6D76E9u, 8);
+	FAST_RMD_STEP_KONLY(e1,a1,b1,c1,d1, fast_rmd_f4(a1,b1,c1), 0x8F1BBCDCu, 15);    FAST_RMD_STEP_XK   (e2,a2,b2,c2,d2, fast_rmd_f2(a2,b2,c2), x1, 0x7A6D76E9u, 11);
+	FAST_RMD_STEP_XK   (d1,e1,a1,b1,c1, fast_rmd_f4(e1,a1,b1), x0, 0x8F1BBCDCu, 14);FAST_RMD_STEP_XK   (d2,e2,a2,b2,c2, fast_rmd_f2(e2,a2,b2), x3, 0x7A6D76E9u, 14);
+	FAST_RMD_STEP_KONLY(c1,d1,e1,a1,b1, fast_rmd_f4(d1,e1,a1), 0x8F1BBD5Cu, 15);    FAST_RMD_STEP_KONLY(c2,d2,e2,a2,b2, fast_rmd_f2(d2,e2,a2), 0x7A6D76E9u, 14);
+	FAST_RMD_STEP_KONLY(b1,c1,d1,e1,a1, fast_rmd_f4(c1,d1,e1), 0x8F1BBCDCu, 9);     FAST_RMD_STEP_KONLY(b2,c2,d2,e2,a2, fast_rmd_f2(c2,d2,e2), 0x7A6D76E9u, 6);
+	FAST_RMD_STEP_XK   (a1,b1,c1,d1,e1, fast_rmd_f4(b1,c1,d1), x4, 0x8F1BBCDCu, 8); FAST_RMD_STEP_XK   (a2,b2,c2,d2,e2, fast_rmd_f2(b2,c2,d2), x0, 0x7A6D76E9u, 14);
+	FAST_RMD_STEP_KONLY(e1,a1,b1,c1,d1, fast_rmd_f4(a1,b1,c1), 0x8F1BBCDCu, 9);     FAST_RMD_STEP_XK   (e2,a2,b2,c2,d2, fast_rmd_f2(a2,b2,c2), x5, 0x7A6D76E9u, 6);
+	FAST_RMD_STEP_XK   (d1,e1,a1,b1,c1, fast_rmd_f4(e1,a1,b1), x3, 0x8F1BBCDCu, 14);FAST_RMD_STEP_KONLY(d2,e2,a2,b2,c2, fast_rmd_f2(e2,a2,b2), 0x7A6D76E9u, 9);
+	FAST_RMD_STEP_XK   (c1,d1,e1,a1,b1, fast_rmd_f4(d1,e1,a1), x7, 0x8F1BBCDCu, 5); FAST_RMD_STEP_XK   (c2,d2,e2,a2,b2, fast_rmd_f2(d2,e2,a2), x2, 0x7A6D76E9u, 12);
+	FAST_RMD_STEP_KONLY(b1,c1,d1,e1,a1, fast_rmd_f4(c1,d1,e1), 0x8F1BBCDCu, 6);     FAST_RMD_STEP_KONLY(b2,c2,d2,e2,a2, fast_rmd_f2(c2,d2,e2), 0x7A6D76E9u, 9);
+	FAST_RMD_STEP_KONLY(a1,b1,c1,d1,e1, fast_rmd_f4(b1,c1,d1), 0x8F1BBDDCu, 8);     FAST_RMD_STEP_KONLY(a2,b2,c2,d2,e2, fast_rmd_f2(b2,c2,d2), 0x7A6D76E9u, 12);
+	FAST_RMD_STEP_XK   (e1,a1,b1,c1,d1, fast_rmd_f4(a1,b1,c1), x5, 0x8F1BBCDCu, 6); FAST_RMD_STEP_XK   (e2,a2,b2,c2,d2, fast_rmd_f2(a2,b2,c2), x7, 0x7A6D76E9u, 5);
+	FAST_RMD_STEP_XK   (d1,e1,a1,b1,c1, fast_rmd_f4(e1,a1,b1), x6, 0x8F1BBCDCu, 5); FAST_RMD_STEP_KONLY(d2,e2,a2,b2,c2, fast_rmd_f2(e2,a2,b2), 0x7A6D76E9u, 15);
+	FAST_RMD_STEP_XK   (c1,d1,e1,a1,b1, fast_rmd_f4(d1,e1,a1), x2, 0x8F1BBCDCu, 12);FAST_RMD_STEP_KONLY(c2,d2,e2,a2,b2, fast_rmd_f2(d2,e2,a2), 0x7A6D77E9u, 8);
+
+	FAST_RMD_STEP_XK   (b1,c1,d1,e1,a1, fast_rmd_f5(c1,d1,e1), x4, 0xA953FD4Eu, 9); FAST_RMD_STEP_ZERO (b2,c2,d2,e2,a2, fast_rmd_f1(c2,d2,e2), 8);
+	FAST_RMD_STEP_XK   (a1,b1,c1,d1,e1, fast_rmd_f5(b1,c1,d1), x0, 0xA953FD4Eu, 15);FAST_RMD_STEP_ZERO (a2,b2,c2,d2,e2, fast_rmd_f1(b2,c2,d2), 5);
+	FAST_RMD_STEP_XK   (e1,a1,b1,c1,d1, fast_rmd_f5(a1,b1,c1), x5, 0xA953FD4Eu, 5); FAST_RMD_STEP_ZERO (e2,a2,b2,c2,d2, fast_rmd_f1(a2,b2,c2), 12);
+	FAST_RMD_STEP_KONLY(d1,e1,a1,b1,c1, fast_rmd_f5(e1,a1,b1), 0xA953FD4Eu, 11);    FAST_RMD_STEP_XONLY(d2,e2,a2,b2,c2, fast_rmd_f1(e2,a2,b2), x4, 9);
+	FAST_RMD_STEP_XK   (c1,d1,e1,a1,b1, fast_rmd_f5(d1,e1,a1), x7, 0xA953FD4Eu, 6); FAST_RMD_STEP_XONLY(c2,d2,e2,a2,b2, fast_rmd_f1(d2,e2,a2), x1, 12);
+	FAST_RMD_STEP_KONLY(b1,c1,d1,e1,a1, fast_rmd_f5(c1,d1,e1), 0xA953FD4Eu, 8);     FAST_RMD_STEP_XONLY(b2,c2,d2,e2,a2, fast_rmd_f1(c2,d2,e2), x5, 5);
+	FAST_RMD_STEP_XK   (a1,b1,c1,d1,e1, fast_rmd_f5(b1,c1,d1), x2, 0xA953FD4Eu, 13);FAST_RMD_STEP_KONLY(a2,b2,c2,d2,e2, fast_rmd_f1(b2,c2,d2), 0x80u, 14);
+	FAST_RMD_STEP_KONLY(e1,a1,b1,c1,d1, fast_rmd_f5(a1,b1,c1), 0xA953FD4Eu, 12);    FAST_RMD_STEP_XONLY(e2,a2,b2,c2,d2, fast_rmd_f1(a2,b2,c2), x7, 6);
+	FAST_RMD_STEP_KONLY(d1,e1,a1,b1,c1, fast_rmd_f5(e1,a1,b1), 0xA953FE4Eu, 5);     FAST_RMD_STEP_XONLY(d2,e2,a2,b2,c2, fast_rmd_f1(e2,a2,b2), x6, 8);
+	FAST_RMD_STEP_XK   (c1,d1,e1,a1,b1, fast_rmd_f5(d1,e1,a1), x1, 0xA953FD4Eu, 12);FAST_RMD_STEP_XONLY(c2,d2,e2,a2,b2, fast_rmd_f1(d2,e2,a2), x2, 13);
+	FAST_RMD_STEP_XK   (b1,c1,d1,e1,a1, fast_rmd_f5(c1,d1,e1), x3, 0xA953FD4Eu, 13);FAST_RMD_STEP_ZERO (b2,c2,d2,e2,a2, fast_rmd_f1(c2,d2,e2), 6);
+	FAST_RMD_STEP_KONLY(a1,b1,c1,d1,e1, fast_rmd_f5(b1,c1,d1), 0xA953FDCEu, 14);
+	a2 = fast_rotl32(a2 + 0x100u + fast_rmd_f1(b2, c2, d2), 5) + e2;
+	e1 = fast_rotl32(e1 + fast_rmd_f5(a1, b1, c1) + 0xA953FD4Eu, 11) + d1;
+
+	// Exact 7-round early-exit: Left stops after step 76, Right stops after step 75
+	if ((fast_rotl32(e1, 10) + fast_rotl32(a2, 10)) != c_FastTargetH2Adj) {
+		return false;
+	}
+	b1 = fast_rotl32(b1, 10);
+	c2 = fast_rotl32(c2, 10);
+
+	FAST_RMD_STEP_XONLY(e2,a2,b2,c2,d2, fast_rmd_f1(a2,b2,c2), x0, 15);
+	FAST_RMD_STEP_XK   (d1,e1,a1,b1,c1, fast_rmd_f5(e1,a1,b1), x6, 0xA953FD4Eu, 8);
+	FAST_RMD_STEP_XONLY(d2,e2,a2,b2,c2, fast_rmd_f1(e2,a2,b2), x3, 13);
+	FAST_RMD_STEP_KONLY(c1,d1,e1,a1,b1, fast_rmd_f5(d1,e1,a1), 0xA953FD4Eu, 5);
+	FAST_RMD_STEP_ZERO (c2,d2,e2,a2,b2, fast_rmd_f1(d2,e2,a2), 11);
+	FAST_RMD_STEP_KONLY(b1,c1,d1,e1,a1, fast_rmd_f5(c1,d1,e1), 0xA953FD4Eu, 6);
+	FAST_RMD_STEP_ZERO (b2,c2,d2,e2,a2, fast_rmd_f1(c2,d2,e2), 11);
+
+	uint32_t h0 = 0xEFCDAB89u + c1 + d2;
+	uint32_t h1 = 0x98BADCFEu + d1 + e2;
+	uint32_t h3 = 0xC3D2E1F0u + a1 + b2;
+	uint32_t h4 = 0x67452301u + b1 + c2;
+	return (h0 == c_FastTargetH160[0]) && (h1 == c_FastTargetH160[1]) &&
+	       (h3 == c_FastTargetH160[3]) && (h4 == c_FastTargetH160[4]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1333,6 +1574,7 @@ void compute_p2pkh_single_fast_kernel(
 	uint32_t nbThread,
 	uint32_t waveOffsetBase,
 	uint32_t numWaves,
+	uint32_t imadOne,
 	FastMatchBuffer* __restrict__ d_MatchBuf)
 {
 	extern __shared__ int64_t smem_gcd[];
@@ -1417,7 +1659,7 @@ void compute_p2pkh_single_fast_kernel(
 				uint32_t isOdd = (sign == 0)
 					? field_sub_parity_u32(t_y, c_FastGy[j])
 					: field_add_parity_u32(t_y, c_FastGy[j]);
-				if (check_comp_p2pkh_u32(px_out, isOdd)) {
+				if (check_comp_p2pkh_imad_u32(px_out, isOdd, imadOne)) {
 					uint32_t localIdx = (sign == 0) ? (uint32_t)(FAST_H + j + 1) : (uint32_t)(FAST_H - j - 1);
 					record_fast_match(d_MatchBuf, tid, waveOffsetBase + w, localIdx);
 				}
